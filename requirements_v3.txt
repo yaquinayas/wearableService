@@ -1,0 +1,910 @@
+
+Mantener la compatibilidad con el codigo actual
+# Requisitos Backend — Wearable Data Service
+
+## 1. Objetivo
+
+El Wearable Data Service será un microservicio independiente encargado de
+recibir, validar, almacenar y consultar datos fisiológicos provenientes de
+Health Connect a través de la aplicación Android.
+
+La integración con Health Connect será responsabilidad de la aplicación móvil. El backend no deberá conectarse directamente con Zepp, Amazfit ni Health Connect.
+
+Los datos provenientes del wearable no formarán parte del Activity Tracking
+Service, no compartirán sus agregados y se almacenarán en una base PostgreSQL
+independiente. La correlación posterior se realizará mediante contratos entre
+servicios o procesos de análisis, utilizando `teacher_id` e intervalos temporales.
+
+---
+
+## 2. Alcance
+
+El Wearable Data Service deberá soportar inicialmente datos provenientes de
+Health Connect y permitir extender posteriormente los tipos soportados sin
+depender de un fabricante específico.
+
+La primera versión deberá contemplar como mínimo:
+
+- Frecuencia cardíaca.
+- Pasos.
+
+Otros tipos, como HRV, sueño, estrés u otras métricas, podrán incorporarse posteriormente según su disponibilidad real en Health Connect y la utilidad para la investigación.
+
+---
+
+## 3. Requisitos funcionales
+
+### BE-HC-001 — Recepción de datos en batch
+
+El Wearable Data Service deberá exponer un endpoint para recibir datos
+procedentes de Health Connect.
+
+Endpoint propuesto:
+
+```text
+POST /health-data/batch
+```
+
+Los datos de salud no deberán enviarse mediante:
+
+```text
+POST /activity-events/batch
+```
+
+Ese endpoint pertenece a otro microservicio y representa eventos del agregado
+`ActivitySession`, no información fisiológica.
+
+---
+
+### BE-HC-002 — Identificación del usuario
+
+Cada registro recibido deberá poder asociarse al docente propietario de los datos.
+
+El `teacher_id` se obtendrá exclusivamente del claim `sub` del JWT durante la
+ingestión. El cliente no enviará `teacher_id` en el body.
+
+---
+
+### BE-HC-003 — Tipos de datos
+
+El backend deberá identificar explícitamente el tipo de dato recibido.
+
+Ejemplos:
+
+```text
+HEART_RATE
+STEPS
+```
+
+El diseño deberá permitir incorporar nuevos tipos sin afectar la lógica existente.
+
+---
+
+### BE-HC-004 — Marca temporal de ocurrencia
+
+Los registros intervalares deberán conservar `start_at` y `end_at`. Cada muestra
+de frecuencia cardíaca deberá conservar su propio `occurred_at`.
+
+También se conservarán `start_zone_offset_seconds` y
+`end_zone_offset_seconds` cuando Health Connect los proporcione. Los offsets
+serán opcionales y no sustituirán los timestamps absolutos.
+
+Las fechas originales se conservarán sin corregirlas con la fecha de recepción.
+
+---
+
+### BE-HC-005 — Marca temporal de registro
+
+El backend deberá almacenar la fecha y hora en la que recibió o persistió el dato.
+
+Ejemplo:
+
+```text
+recorded_at
+```
+
+Esto permitirá identificar retrasos entre:
+
+```text
+Wearable
+→ Zepp
+→ Health Connect
+→ App
+→ Backend
+```
+
+---
+
+### BE-HC-006 — Fuente del dato
+
+Cada registro deberá conservar información sobre su fuente.
+
+Como mínimo deberá soportarse:
+
+```text
+HEALTH_CONNECT
+```
+
+No deberá asumirse que Health Connect implica necesariamente un fabricante concreto.
+
+---
+
+### BE-HC-007 — Identificación de origen
+
+Cuando Health Connect proporcione información sobre el origen del registro, esta deberá poder conservarse.
+
+Por ejemplo:
+
+```text
+data_origin
+```
+
+Esto podrá permitir posteriormente identificar si un dato fue escrito en Health Connect por Zepp, Samsung Health u otra aplicación.
+
+---
+
+### BE-HC-008 — Identificación del dispositivo
+
+Cuando esté disponible, el sistema deberá permitir almacenar información del dispositivo relacionado con el registro.
+
+El dispositivo deberá considerarse información opcional, dado que Health Connect puede no proporcionar siempre todos los datos del dispositivo físico.
+
+---
+
+### BE-HC-009 — Idempotencia
+
+El backend deberá evitar la duplicación de datos cuando el cliente reenvíe un batch como consecuencia de:
+
+- pérdida de conectividad;
+- timeout;
+- cierre de la aplicación;
+- reintentos;
+- errores temporales.
+
+`health_data_records` tendrá un UUID interno generado por el backend. La identidad
+externa será `metadata.id`, recibida como `health_connect_record_id`.
+
+La unicidad será:
+
+```text
+UNIQUE (teacher_id, data_type, health_connect_record_id)
+```
+
+Android no generará otro identificador para registros provenientes de Health
+Connect. `health_connect_record_id` será obligatorio para `UPSERT` y `DELETE`.
+
+---
+
+### BE-HC-010 — Procesamiento transaccional del batch
+
+Cada batch se procesará con semántica fail-all dentro de una única transacción
+PostgreSQL. Cualquier error estructural, de autorización o persistencia producirá
+rollback completo.
+
+Los registros ya procesados se informarán como `IGNORED` y no producirán error.
+Una respuesta HTTP 200 no contendrá rechazos parciales.
+
+---
+
+### BE-HC-011 — Validación temporal
+
+Los timestamps deberán ser parseables, pero no se rechazará un registro por
+estar en el futuro, ser antiguo, contener un intervalo vacío o invertido, tener
+muestras desordenadas o incluir muestras fuera de su intervalo.
+
+Estas anomalías se conservarán y generarán `quality_flags`. Un timestamp superior
+a `server_now + 5 minutos` se marcará como `TIMESTAMP_IN_FUTURE`, pero no causará
+rollback.
+
+---
+
+### BE-HC-012 — Datos históricos
+
+El backend deberá aceptar datos históricos.
+
+Esto es obligatorio debido a que el wearable puede sincronizar con Zepp y Health Connect varios minutos u horas después de haberse generado una medición.
+
+---
+
+### BE-HC-013 — Independencia de ActivitySession
+
+Los datos fisiológicos no deberán requerir obligatoriamente un `session_id`.
+
+Un dato deberá poder almacenarse utilizando como asociación principal:
+
+```text
+teacher_id
+data_type
+health_connect_record_id
+intervalo temporal original
+```
+
+Esto permitirá correlacionarlo posteriormente con sesiones y segmentos.
+
+---
+
+### BE-HC-014 — Correlación temporal con sesiones
+
+La primera fase almacenará datos sin asociarlos a sesiones. Una fase posterior de
+análisis podrá correlacionarlos con sesiones obtenidas mediante una API, dataset
+o exportación explícita del Activity Tracking Service. El Wearable Data Service
+no accederá directamente a la base de datos del otro servicio.
+
+Ejemplo conceptual:
+
+```text
+teacher_id = X
+
+session.started_at <= health_data.occurred_at
+AND
+health_data.occurred_at <= session.ended_at
+```
+
+---
+
+### BE-HC-015 — Correlación temporal con segmentos
+
+La primera fase no persistirá asociaciones con `ActivitySegment`. La correlación
+se realizará posteriormente usando información obtenida mediante un contrato
+externo y deberá poder recalcularse si los segmentos son editados.
+
+Esto permitirá posteriormente realizar análisis por tipo de actividad.
+
+---
+
+### BE-HC-016 — Independencia del fabricante
+
+El dominio del Wearable Data Service no deberá contener entidades específicas
+como:
+
+```text
+AmazfitHeartRate
+ZeppHeartRate
+SamsungHeartRate
+```
+
+Deberá utilizar modelos independientes del fabricante.
+
+Ejemplos:
+
+```text
+HeartRateSample
+StepsSample
+HealthDataRecord
+```
+
+---
+
+### BE-HC-017 — Consulta por rango temporal
+
+El backend deberá permitir recuperar datos fisiológicos mediante:
+
+- docente;
+- tipo de dato;
+- fecha inicial;
+- fecha final.
+
+Ejemplo conceptual:
+
+```text
+GET /health-data?data_type=HEART_RATE&from=...&to=...
+```
+
+`data_type`, `from` y `to` serán obligatorios. El contrato completo se define en
+la sección 13.
+
+---
+
+### BE-HC-018 — Validación de unidades
+
+Cada tipo de dato deberá utilizar unidades conocidas y consistentes.
+
+Ejemplos:
+
+```text
+HEART_RATE → beats/minute
+STEPS      → count
+```
+
+El cliente no enviará `unit`. El backend derivará unidades conocidas:
+
+```text
+HEART_RATE → beats/minute
+STEPS      → count
+```
+
+---
+
+### BE-HC-019 — Validación de valores
+
+Para permitir evaluar la confiabilidad de los datos entregados por Health
+Connect, el backend aceptará y conservará anomalías semánticas, incluyendo:
+
+- frecuencia cardíaca negativa, cero o fuera del rango documentado;
+- conteo de pasos negativo, cero o fuera del rango documentado;
+- intervalos vacíos o invertidos;
+- muestras fuera del intervalo;
+- muestras desordenadas o repetidas;
+- timestamps futuros;
+- offsets fuera del rango estándar.
+
+Solo se rechazarán datos que no puedan interpretarse o almacenarse de forma
+estructural: JSON o timestamps no parseables, campos obligatorios ausentes,
+identidad ausente, enums desconocidos, enteros fuera de `i64`, límites de tamaño,
+autorización o fallos de persistencia.
+
+---
+
+### BE-HC-020 — Metadatos
+
+El backend deberá permitir conservar metadatos adicionales que Health Connect proporcione y que sean relevantes para investigación o trazabilidad.
+
+Se utilizarán:
+
+```text
+metadata_json JSONB
+raw_payload_json JSONB
+quality_flags TEXT[]
+```
+
+El objeto `record` recibido se conservará como `raw_payload_json`. Las columnas
+principales seguirán siendo la fuente para identidad y consultas.
+
+---
+
+## 4. Persistencia
+
+El microservicio tendrá una conexión y un esquema PostgreSQL propios. La
+persistencia utilizará un registro fuente común con tablas especializadas:
+
+```text
+health_data_records 1 ── N heart_rate_samples
+health_data_records 1 ── 1 step_records
+```
+
+`health_data_records` conservará como mínimo:
+
+```text
+id UUID
+teacher_id UUID
+data_type
+health_connect_record_id TEXT
+health_connect_last_modified_at TIMESTAMPTZ
+client_record_id TEXT NULL
+client_record_version BIGINT NULL
+start_at TIMESTAMPTZ
+end_at TIMESTAMPTZ
+start_zone_offset_seconds INTEGER NULL
+end_zone_offset_seconds INTEGER NULL
+source
+data_origin
+recording_method
+device JSONB NULL
+metadata_json JSONB
+raw_payload_json JSONB
+quality_flags TEXT[]
+recorded_at TIMESTAMPTZ
+created_at TIMESTAMPTZ
+updated_at TIMESTAMPTZ
+```
+
+`heart_rate_samples` conservará cada muestra original mediante
+`health_data_record_id`, `occurred_at` y `beats_per_minute` representable por
+`i64`.
+
+`step_records` conservará `health_data_record_id` y `count` representable por
+`i64`.
+
+El registro común y sus datos especializados se persistirán dentro de la misma
+transacción. No se utilizará una columna genérica `value` para mezclar métricas.
+
+Las eliminaciones usarán una tabla separada con identidad técnica mínima:
+
+```text
+health_data_deletions
+
+teacher_id
+data_type
+health_connect_record_id
+deleted_at
+created_at
+```
+
+Un `DeletionChange` borrará físicamente el registro, muestras, detalle de pasos,
+payload y metadata. El tombstone impedirá reimportaciones accidentales sin
+conservar el valor fisiológico eliminado.
+
+---
+
+## 5. Índices
+
+Como mínimo deberán evaluarse índices sobre:
+
+```text
+teacher_id
+data_type
+start_at
+recorded_at
+```
+
+y especialmente índices compuestos orientados a consultas temporales:
+
+```text
+(teacher_id, data_type, start_at)
+(teacher_id, data_type, recorded_at)
+```
+
+---
+
+## 6. Autenticación y autorización
+
+### BE-HC-021
+
+El endpoint `/health-data/batch` deberá requerir autenticación.
+
+### BE-HC-022
+
+Un usuario solo deberá poder registrar datos correspondientes a su propia identidad.
+
+### BE-HC-023
+
+El backend no deberá aceptar que un cliente autenticado suplante a otro `teacher_id`.
+
+### BE-HC-024
+
+Un teacher consultará exclusivamente los datos asociados al `sub` del JWT. Un
+admin podrá consultar otro docente únicamente enviando `teacher_id` de forma
+explícita. No existirá consulta global implícita para admin.
+
+---
+
+## 7. Sincronización
+
+El backend deberá soportar:
+
+- batches;
+- reintentos;
+- idempotencia;
+- recepción fuera de orden;
+- recepción tardía;
+- duplicados;
+- sincronización histórica.
+
+No deberá asumir que los datos llegan cronológicamente.
+
+La aplicación Android utilizará WorkManager con frecuencia objetivo de 1 a 4
+horas. La ejecución no será exacta y dependerá de conectividad, batería, Doze y
+restricciones del sistema.
+
+La primera sincronización realizará una carga histórica inicial. Las siguientes
+utilizarán Changes API con un token independiente para cada tipo de dato.
+
+Los cambios se guardarán primero en una cola local persistente. Android podrá
+dividir una página en varios batches y solo avanzará el ChangesToken después de
+que el backend confirme todas las operaciones correspondientes.
+
+Se procesarán `UpsertionChange` y `DeletionChange`. La ausencia de
+`metadata.id` será un error local no reintentable; Android no generará un ID
+sustituto ni un hash.
+
+---
+
+## 8. Organización interna
+
+La funcionalidad se implementará como un proyecto Rust independiente dentro de
+`microserviceWearable/`.
+
+Se agregarán módulos `health` junto a los módulos existentes. No se moverán ni
+reorganizarán los módulos `activity` actuales. Estructura conceptual:
+
+```text
+domain/
+└── health/
+
+application/
+└── health/
+
+infrastructure/
+└── persistence/
+    └── postgres/
+        └── módulos health junto a los repositorios actuales
+
+interfaces/
+└── http/
+    └── health_data/
+```
+
+---
+
+## 9. Requisitos no funcionales
+
+### BE-HC-NF-001 — Extensibilidad
+
+La incorporación de nuevas métricas no deberá requerir modificar el procesamiento principal de Activity Tracking.
+
+### BE-HC-NF-002 — Trazabilidad
+
+Deberá ser posible conocer:
+
+```text
+cuándo ocurrió el dato
+cuándo llegó
+qué fuente lo proporcionó
+qué usuario lo originó
+```
+
+### BE-HC-NF-003 — Integridad
+
+No deberán generarse duplicados como consecuencia de reintentos.
+
+### BE-HC-NF-004 — Compatibilidad offline-first
+
+La API deberá soportar sincronización posterior desde almacenamiento local.
+
+### BE-HC-NF-005 — Fabricante agnóstico
+
+El backend no deberá depender de APIs de Amazfit o Zepp.
+
+### BE-HC-NF-006 — Escalabilidad evolutiva
+
+El servicio deberá mantener contratos HTTP y persistencia propios para poder
+desplegarse, escalarse y versionarse independientemente del Activity Tracking
+Service.
+
+---
+
+## 10. Fuera de alcance inicial
+
+Para la primera versión no se requiere:
+
+- integración directa con la API de Zepp;
+- integración directa con Amazfit;
+- comunicación directa con el reloj;
+- procesamiento fisiológico avanzado;
+- cálculo de estrés propio;
+- interpretación clínica;
+- acceso directo a la base PostgreSQL del Activity Tracking Service;
+- correlación online obligatoria con sesiones o segmentos durante la ingestión;
+- sincronización backend → Health Connect.
+
+La app debe preservar la mayor granularidad que Health Connect entregue y enviar
+esos datos al Wearable Data Service sin calcular agregados previos.
+
+---
+
+## 11. Contrato de `POST /health-data/batch`
+
+El body contendrá un arreglo no vacío `operations`. Cada elemento utilizará
+`operation` como discriminador `UPSERT` o `DELETE` y `data_type` como
+discriminador `HEART_RATE` o `STEPS`. El arreglo podrá mezclar tipos y
+operaciones.
+
+### 11.1 UPSERT de frecuencia cardíaca
+
+```json
+{
+  "operations": [
+    {
+      "operation": "UPSERT",
+      "data_type": "HEART_RATE",
+      "record": {
+        "health_connect_record_id": "hc-heart-rate-001",
+        "last_modified_at": "2026-08-26T14:10:00Z",
+        "client_record_id": null,
+        "client_record_version": null,
+        "start_at": "2026-08-26T14:00:00Z",
+        "end_at": "2026-08-26T14:05:00Z",
+        "start_zone_offset_seconds": -18000,
+        "end_zone_offset_seconds": -18000,
+        "data_origin": "com.huami.watch.hmwatchmanager",
+        "recording_method": "AUTOMATICALLY_RECORDED",
+        "device": {
+          "manufacturer": "Amazfit",
+          "model": "GTR",
+          "type": "WATCH"
+        },
+        "samples": [
+          {
+            "occurred_at": "2026-08-26T14:00:00Z",
+            "beats_per_minute": 78
+          }
+        ],
+        "additional_metadata": {}
+      }
+    }
+  ]
+}
+```
+
+`samples` será obligatorio, pero podrá estar vacío para conservar un registro
+anómalo. Cada BPM será cualquier entero representable por `i64`.
+
+### 11.2 UPSERT de pasos
+
+```json
+{
+  "operations": [
+    {
+      "operation": "UPSERT",
+      "data_type": "STEPS",
+      "record": {
+        "health_connect_record_id": "hc-steps-001",
+        "last_modified_at": "2026-08-26T14:10:00Z",
+        "client_record_id": null,
+        "client_record_version": null,
+        "start_at": "2026-08-26T13:00:00Z",
+        "end_at": "2026-08-26T14:00:00Z",
+        "start_zone_offset_seconds": -18000,
+        "end_zone_offset_seconds": -18000,
+        "data_origin": "com.huami.watch.hmwatchmanager",
+        "recording_method": "AUTOMATICALLY_RECORDED",
+        "device": {
+          "manufacturer": "Amazfit",
+          "model": "GTR",
+          "type": "WATCH"
+        },
+        "count": 842,
+        "additional_metadata": {}
+      }
+    }
+  ]
+}
+```
+
+`count` será cualquier entero representable por `i64`. No se calcularán
+acumulados diarios durante la ingestión.
+
+### 11.3 Campos comunes
+
+Serán obligatorios en `UPSERT`: `health_connect_record_id`, `last_modified_at`,
+`start_at`, `end_at`, `data_origin`, `recording_method` y el contenido específico
+`samples` o `count`.
+
+Serán opcionales: `client_record_id`, `client_record_version`, ambos offsets,
+`device` y `additional_metadata`.
+
+`recording_method` aceptará:
+
+```text
+UNKNOWN
+ACTIVELY_RECORDED
+AUTOMATICALLY_RECORDED
+MANUAL_ENTRY
+```
+
+El cliente no enviará `teacher_id`, `source`, `unit` ni `recorded_at`. El backend
+los resolverá o generará.
+
+### 11.4 DELETE
+
+```json
+{
+  "operations": [
+    {
+      "operation": "DELETE",
+      "data_type": "HEART_RATE",
+      "health_connect_record_id": "hc-heart-rate-001"
+    }
+  ]
+}
+```
+
+`DELETE` no incluirá `record` y será idempotente.
+
+### 11.5 Respuesta exitosa
+
+```json
+{
+  "results": [
+    {
+      "operation_index": 0,
+      "data_type": "HEART_RATE",
+      "health_connect_record_id": "hc-heart-rate-001",
+      "status": "ACCEPTED"
+    }
+  ]
+}
+```
+
+Existirá exactamente un resultado por operación y en el mismo orden. `status`
+aceptará `ACCEPTED`, `UPDATED`, `IGNORED` o `DELETED`. Android verificará
+`results.length == operations.length` antes de confirmar el batch.
+
+---
+
+## 12. Versionado y eliminaciones
+
+Para una identidad existente se comparará `last_modified_at` con la versión
+persistida:
+
+- identidad nueva: `ACCEPTED`;
+- versión más reciente: reemplazo transaccional y `UPDATED`;
+- mismo timestamp y mismo contenido: `IGNORED`;
+- versión anterior: `IGNORED`;
+- mismo timestamp y contenido diferente: HTTP 409 `VERSION_CONFLICT`.
+
+Una actualización de `HEART_RATE` reemplazará completamente sus muestras. Una
+actualización de `STEPS` reemplazará el detalle dentro de la misma transacción.
+
+`DeletionChange` eliminará físicamente el registro y conservará únicamente el
+tombstone técnico definido en la sección 4.
+
+La primera operación `DELETE` insertará el tombstone aunque el registro todavía
+no exista en el backend y responderá `DELETED`. Un `DELETE` repetido sobre el
+mismo tombstone responderá `IGNORED`.
+
+Un `UPSERT` cuya identidad ya tenga tombstone responderá `IGNORED` y no restaurará
+el contenido. Health Connect no deberá reutilizar un ID eliminado como identidad
+de un registro nuevo.
+
+---
+
+## 13. Consulta temporal
+
+Ruta:
+
+```text
+GET /health-data
+```
+
+Parámetros obligatorios:
+
+```text
+data_type
+from
+to
+```
+
+Parámetros opcionales:
+
+```text
+teacher_id
+data_origin
+time_basis
+quality
+limit
+offset
+```
+
+`teacher_id` solo podrá utilizarse con alcance admin. `time_basis` aceptará:
+
+- `OCCURRED`, predeterminado: devuelve registros completos que se superpongan
+  con `[from, to)` mediante `start_at < to AND end_at > from`;
+- `RECORDED`: aplica `[from, to)` sobre `recorded_at` para recuperar datos cuyos
+  timestamps originales sean anómalos.
+
+`quality` aceptará `ALL`, `FLAGGED` o `UNFLAGGED`; `ALL` será predeterminado.
+
+Paginación:
+
+```text
+limit: 100 por defecto, máximo 1000
+offset: 0 por defecto
+rango máximo from/to: 31 días
+```
+
+Con `OCCURRED` se ordenará por `start_at` y `health_connect_record_id`. Con
+`RECORDED` se ordenará por `recorded_at` y `health_connect_record_id`.
+
+Respuesta:
+
+```json
+{
+  "teacher_id": "UUID",
+  "data_type": "HEART_RATE",
+  "items": [
+    {
+      "id": "UUID",
+      "recorded_at": "2026-08-26T14:12:00Z",
+      "quality_flags": [],
+      "record": {
+        "health_connect_record_id": "hc-heart-rate-001",
+        "last_modified_at": "2026-08-26T14:10:00Z",
+        "start_at": "2026-08-26T14:00:00Z",
+        "end_at": "2026-08-26T14:05:00Z",
+        "data_origin": "com.huami.watch.hmwatchmanager",
+        "recording_method": "AUTOMATICALLY_RECORDED",
+        "samples": [
+          {
+            "occurred_at": "2026-08-26T14:00:00Z",
+            "beats_per_minute": 78
+          }
+        ]
+      }
+    }
+  ],
+  "limit": 100,
+  "offset": 0
+}
+```
+
+La respuesta no incluirá `total`. Para `STEPS`, `record` contendrá `count` en
+lugar de `samples`.
+
+---
+
+## 14. Calidad y confiabilidad del dato
+
+`quality_flags` se almacenará como:
+
+```text
+TEXT[] NOT NULL DEFAULT '{}'
+```
+
+Los flags serán informativos, no se repetirán y se ordenarán antes de persistir.
+No existirá un `CHECK` SQL con una lista cerrada.
+
+Como mínimo se contemplarán:
+
+```text
+HEART_RATE_OUTSIDE_HEALTH_CONNECT_RANGE
+STEPS_OUTSIDE_HEALTH_CONNECT_RANGE
+INVALID_SOURCE_INTERVAL
+SAMPLE_OUTSIDE_RECORD_INTERVAL
+SAMPLES_NOT_ORDERED
+DUPLICATE_SAMPLE
+TIMESTAMP_IN_FUTURE
+INVALID_ZONE_OFFSET
+```
+
+La presencia de flags no cambiará `ACCEPTED` o `UPDATED`. El dato original no se
+normalizará, corregirá ni eliminará.
+
+---
+
+## 15. Límites y errores HTTP
+
+Límites iniciales:
+
+```text
+operations: entre 1 y 1000
+request descomprimido: máximo 10 MiB
+additional_metadata: máximo 64 KiB por registro
+```
+
+No se impondrá un máximo adicional de muestras. Un registro fuente no se dividirá
+entre batches.
+
+Formato de error:
+
+```json
+{
+  "code": "INVALID_OPERATION",
+  "error": "Descripción",
+  "operation_index": 3,
+  "data_type": "HEART_RATE",
+  "health_connect_record_id": "hc-heart-rate-001"
+}
+```
+
+Los tres campos de contexto de operación serán opcionales.
+
+Mapa inicial:
+
+- HTTP 400 `EMPTY_BATCH`;
+- HTTP 400 `BATCH_LIMIT_EXCEEDED`;
+- HTTP 400 `INVALID_OPERATION` para operaciones estructuralmente no procesables;
+- HTTP 401 `UNAUTHORIZED`;
+- HTTP 403 `FORBIDDEN`;
+- HTTP 409 `VERSION_CONFLICT`;
+- HTTP 413 `PAYLOAD_TOO_LARGE`;
+- HTTP 415 `UNSUPPORTED_MEDIA_TYPE`;
+- HTTP 422 `INVALID_JSON`;
+- HTTP 500 `INTERNAL_ERROR`.
+
+Android decidirá mediante HTTP y `code`, no interpretando el texto.
+
+---
+
+## 16. Retención
+
+La primera versión no aplicará expiración automática a registros fisiológicos ni
+tombstones. Los datos se conservarán con su granularidad completa mientras el
+proyecto de investigación los requiera.
+
+Una eliminación integral autorizada del docente deberá borrar registros comunes,
+datos especializados y tombstones.
+
+Antes de producción deberá documentarse quién autoriza y ejecuta esa eliminación,
+además de la política institucional de retención, tratamiento de datos y
+consentimiento. Esta decisión técnica no reemplaza obligaciones éticas o legales.

@@ -1,0 +1,950 @@
+ROADMAP — WEARABLE DATA SERVICE
+===============================
+
+Estado: SPRINT 0 COMPLETADO; implementación no iniciada.
+Documento de entrada: requirements_v3.txt.
+Fecha de validación inicial: 2026-08-26.
+
+
+1. OBJETIVO
+===========
+
+Construir un microservicio Rust independiente para recibir, persistir y consultar
+datos obtenidos por la aplicación Android desde Health Connect. El servicio
+tendrá proceso HTTP, configuración, autenticación y PostgreSQL propios.
+
+La primera entrega soportará:
+
+- frecuencia cardíaca;
+- pasos;
+- batches offline-first;
+- idempotencia;
+- consulta temporal;
+- correlación temporal con sesiones y segmentos.
+
+El backend no se conectará directamente con Health Connect, Zepp ni fabricantes
+de wearables.
+
+
+2. RESTRICCIONES DEL DESARROLLO
+==============================
+
+- Proyecto independiente dentro de `microserviceWearable/`.
+- Mantener Domain, Application, Infrastructure e Interfaces HTTP.
+- Domain y Application no conocerán SQLx.
+- No depender del código, agregados ni repositorios del Activity Tracking Service.
+- No modificar `POST /activity-events/batch`; pertenece a otro microservicio.
+- PostgreSQL será una instancia o base lógica independiente para este servicio.
+- La correlación futura usará API, dataset o exportación explícita; nunca acceso
+  directo a tablas privadas del Activity Tracking Service.
+- Los cambios serán pequeños, incrementales y verificables.
+- El DDL propio se documentará en `microserviceWearable/docs/database/schema.sql`.
+- La suite completa se ejecutará secuencialmente con:
+
+    cd microserviceWearable
+    cargo test -- --test-threads=1
+
+
+3. RESULTADO DE LA VALIDACIÓN DE REQUIREMENTS_V3.TXT
+====================================================
+
+3.1. Requisitos compatibles y suficientemente definidos
+
+- Endpoint separado POST /health-data/batch.
+- teacher_id obtenido del JWT y no del cuerpo.
+- Separación de los eventos de actividad.
+- Soporte inicial para HEART_RATE y STEPS.
+- Independencia del fabricante.
+- Recepción tardía y fuera de orden.
+- Persistencia PostgreSQL independiente.
+- metadata_json como complemento, no sustituto de columnas consultables.
+- Consulta por docente, tipo y rango temporal.
+- Correlación temporal posterior con sesiones y segmentos.
+
+3.2. Decisiones bloqueantes identificadas en la validación inicial
+
+Los siguientes puntos fueron identificados antes de crear el esquema o los DTOs.
+Las decisiones correspondientes quedaron resueltas y consolidadas en las
+secciones 4 y 5 y en requirements_v3.txt:
+
+1. Granularidad temporal:
+   - HeartRateRecord contiene un intervalo y múltiples muestras, cada una con su
+     propio instante y BPM.
+   - StepsRecord contiene un conteo correspondiente a un intervalo start/end.
+   - El modelo conceptual occurred_at + value no representa ambos casos sin
+     perder información.
+
+2. Identidad y modificaciones:
+   - Debe diferenciarse el UUID idempotente del request, el id asignado por
+     Health Connect, clientRecordId, clientRecordVersion y lastModifiedTime.
+   - Debe definirse si una versión posterior actualiza el registro previo, se
+     rechaza o se conserva como una nueva versión.
+
+3. Eliminaciones:
+   - Health Connect puede informar eliminaciones mediante su flujo de cambios.
+   - requirements_v3.txt no define cómo notificarlas ni si el backend hará
+     borrado físico, borrado lógico o conservará auditoría.
+
+4. Semántica del batch:
+   - Debe decidirse fail-all o aceptación parcial.
+   - Debe definirse la respuesta exacta para registros aceptados, ignorados,
+     actualizados, eliminados y rechazados.
+   - Deben fijarse límites de registros y tamaño del request.
+
+5. Validación temporal:
+   - "momento razonable de recepción" no es una regla comprobable.
+   - Debe fijarse la tolerancia máxima hacia el futuro.
+   - No debe limitarse la antigüedad de datos históricos salvo decisión explícita.
+
+6. Unidades y valores:
+   - Debe decidirse si el cliente envía unit o el servidor la deriva de data_type.
+   - STEPS requiere un entero; HEART_RATE requiere BPM por muestra.
+   - Deben definirse límites estructurales sin convertirlos en interpretación
+     clínica.
+
+7. Consultas y autorización:
+   - Debe definirse si teacher consulta solo sus datos.
+   - Debe definirse si admin puede consultar otros docentes y bajo qué permiso.
+   - Deben fijarse rango [from, to), paginación, orden y límites máximos.
+
+8. Correlación:
+   - Debe definirse el comportamiento para sesiones o segmentos abiertos.
+   - Debe evitarse duplicar muestras cuando una consulta atraviese límites de
+     segmentos contiguos.
+
+9. Privacidad y retención:
+   - Deben definirse retención, eliminación solicitada, auditoría de acceso y
+     exposición de metadata potencialmente sensible.
+   - Estos puntos pueden quedar fuera de la primera entrega, pero la decisión debe
+     quedar documentada explícitamente.
+
+3.3. Ajustes necesarios al modelo conceptual
+
+- recorded_at será generado por PostgreSQL o por el backend; el cliente no lo
+  controlará.
+- last_modified_at representará, si se conserva, la modificación reportada por
+  Health Connect y no reemplazará recorded_at.
+- data_origin representa la aplicación que escribió el registro en Health
+  Connect; source identifica el canal de integración, inicialmente
+  HEALTH_CONNECT.
+- La información del dispositivo debe modelarse como opcional y no confundirse
+  con device_id usado por activity_events.
+- La implementación debe preservar las muestras de frecuencia cardíaca y los
+  intervalos de pasos sin calcular agregados previos.
+
+
+4. CONTRATO BASE APROBADO EN EL SPRINT 0
+========================================
+
+Esta sección consolida las decisiones aprobadas. Nada de lo descrito se encuentra
+implementado aún.
+
+4.1. Representación
+
+- DECISIÓN APROBADA: la aplicación enviará los registros obtenidos desde Health
+  Connect sin agregación ni correlación previa.
+- DECISIÓN APROBADA: el backend almacenará individualmente cada registro fuente y
+  conservará todas sus muestras originales.
+- HEART_RATE conservará el intervalo del registro y cada muestra con occurred_at
+  y beats_per_minute.
+- STEPS conservará cada intervalo original con start_at, end_at y count; no se
+  transformará en un contador acumulado diario.
+- DECISIÓN APROBADA: todos los timestamps se conservarán como instantes absolutos
+  y los offsets locales originales se almacenarán además en campos estructurados
+  opcionales.
+- Cada registro podrá conservar start_zone_offset_seconds y
+  end_zone_offset_seconds. La ausencia de estos datos en Health Connect no hará
+  inválido el registro.
+- Los offsets no reemplazarán start_at ni end_at y no se utilizarán como base para
+  ordenar o correlacionar registros.
+- La correlación con ActivitySession y ActivitySegment se realizará
+  posteriormente durante la fase de análisis.
+- DECISIÓN APROBADA: se utilizará una tabla común para el registro fuente y
+  tablas especializadas para los datos propios de cada tipo.
+- El modelo conceptual inicial será:
+
+    health_data_records 1 -> N heart_rate_samples
+    health_data_records 1 -> 1 step_records
+
+- health_data_records conservará identidad, propietario, tipo, intervalo,
+  offsets, procedencia, dispositivo, metadata_json, raw_payload_json y
+  quality_flags.
+- heart_rate_samples conservará occurred_at y beats_per_minute por cada muestra
+  original.
+- step_records conservará count para el intervalo del registro fuente.
+- El registro padre y sus datos especializados se persistirán dentro de la misma
+  transacción.
+- Las foreign keys deberán eliminar o invalidar coherentemente los datos hijos
+  cuando se aplique la política de eliminación que se apruebe en el incremento
+  0.2.
+- No forzar ambos tipos dentro de una única columna value si eso debilita las
+  restricciones de integridad.
+
+4.1.1. Sincronización Android aprobada
+
+- La aplicación utilizará WorkManager con una frecuencia objetivo de 1 a 4 horas.
+- La ejecución no se considerará exacta; dependerá de restricciones del sistema,
+  batería, conectividad y Doze.
+- La primera sincronización realizará una carga histórica inicial.
+- Las sincronizaciones posteriores utilizarán Changes API.
+- Se mantendrá un ChangesToken independiente por tipo de dato.
+- Los cambios se guardarán primero en una cola local persistente.
+- Una ejecución podrá dividir los cambios en varios batches limitados.
+- El ChangesToken avanzará únicamente después de que el backend confirme todos
+  los cambios asociados.
+- Altas, modificaciones y eliminaciones deberán conservar su identidad original.
+- La compresión GZIP se evaluará en el Sprint 3 después de medir payloads reales;
+  no forma parte del modelo de datos.
+- El alcance inicial continúa limitado a HEART_RATE y STEPS. SpO2 requiere una
+  ampliación posterior del alcance.
+
+4.2. Idempotencia y versiones
+
+- DECISIÓN APROBADA: health_data_records tendrá un id UUID interno generado por
+  el backend. Este id será la primary key y será referenciado por las tablas
+  especializadas.
+- El cliente no generará un record_id adicional para los registros obtenidos de
+  Health Connect.
+- health_connect_record_id conservará metadata.id como TEXT y será obligatorio
+  para altas y modificaciones procedentes de Health Connect.
+- DECISIÓN APROBADA: la identidad y versión de origen se conservarán en columnas
+  estructuradas:
+
+    health_connect_record_id         TEXT        NOT NULL
+    health_connect_last_modified_at  TIMESTAMPTZ NOT NULL
+    client_record_id                 TEXT        NULL
+    client_record_version            BIGINT      NULL
+
+- metadata.id y metadata.lastModifiedTime serán obligatorios en altas y
+  modificaciones.
+- clientRecordId y clientRecordVersion serán opcionales porque dependen de la
+  aplicación que escribió originalmente el registro en Health Connect.
+- Estos campos también podrán permanecer en raw_payload_json, pero el JSON no
+  será la fuente utilizada para idempotencia ni control de versiones.
+- La idempotencia se garantizará mediante:
+
+    UNIQUE (teacher_id, data_type, health_connect_record_id)
+
+- La clave compuesta aislará los datos de cada docente y tipo sin asumir que el
+  identificador externo es global.
+- DECISIÓN APROBADA: las altas y modificaciones utilizarán control estricto por
+  health_connect_last_modified_at:
+  - una identidad inexistente se insertará y se informará como accepted;
+  - una versión más reciente reemplazará transaccionalmente el registro común y
+    todos sus datos especializados y se informará como updated;
+  - una versión con el mismo timestamp y contenido se informará como ignored;
+  - una versión con el mismo timestamp y contenido diferente se rechazará como
+    inconsistente y no modificará la información persistida;
+  - una versión anterior se ignorará para impedir que datos tardíos sobrescriban
+    una versión más reciente.
+- Las versiones anteriores se incluirán en ignored en la respuesta HTTP; el
+  motivo stale podrá registrarse internamente sin crear otra colección pública.
+- Al actualizar HEART_RATE, las muestras previas del registro fuente serán
+  reemplazadas completamente por las muestras recibidas en la nueva versión.
+- Al actualizar STEPS, el detalle especializado se reemplazará dentro de la misma
+  transacción.
+- DECISIÓN APROBADA: DeletionChange se representará mediante una operación DELETE
+  que contiene data_type y health_connect_record_id. El tipo será conocido porque
+  Android mantendrá un ChangesToken independiente por tipo.
+- Una eliminación borrará físicamente health_data_records y sus datos
+  especializados mediante la transacción correspondiente.
+- La identidad mínima de la eliminación se conservará separadamente en
+  health_data_deletions:
+
+    teacher_id
+    data_type
+    health_connect_record_id
+    deleted_at
+    created_at
+
+- health_data_deletions no conservará muestras, valores fisiológicos,
+  raw_payload_json, dispositivo ni metadata del registro eliminado.
+- Un DELETE repetido se tratará como idempotente.
+- El tombstone impedirá que una carga histórica atrasada restaure silenciosamente
+  un registro eliminado.
+- El primer DELETE insertará el tombstone aunque el registro fuente todavía no
+  exista y responderá DELETED. Un DELETE repetido responderá IGNORED.
+- Un UPSERT cuya identidad tenga tombstone responderá IGNORED y no restaurará el
+  contenido eliminado.
+- Aunque se espera que las eliminaciones sean infrecuentes en el flujo
+  smartwatch -> Zepp -> Health Connect, se soportarán porque Health Connect
+  expone eliminaciones realizadas posteriormente en su almacén por usuarios o
+  aplicaciones autorizadas.
+- DECISIÓN APROBADA: health_connect_record_id será obligatorio para UPSERT y
+  DELETE. El backend rechazará cualquier operación que no lo incluya.
+- Android no generará una identidad sustituta ni calculará hashes cuando
+  metadata.id esté ausente. El registro se conservará como error local no
+  reintentable hasta corregir el mapping o descartarlo explícitamente.
+
+4.3. Intervalos
+
+- Usar intervalos semiabiertos [from, to) para consultas y correlación.
+- GET /health-data devolverá registros fuente completos por superposición.
+- Durante el análisis, HEART_RATE podrá seleccionar muestras cuyo occurred_at
+  esté dentro del intervalo requerido.
+- STEPS conservará su intervalo original. La primera versión no distribuirá el
+  conteo proporcionalmente entre sesiones o segmentos sin una regla aprobada.
+
+4.4. Autorización
+
+- teacher registrará y consultará exclusivamente datos asociados al sub del JWT.
+- teacher_id no formará parte del payload de ingestión.
+- El alcance de consulta de admin debe aprobarse antes de implementar GET.
+
+4.5. Contrato HTTP del batch
+
+- DECISIÓN APROBADA: la ingestión utilizará un único endpoint:
+
+    POST /health-data/batch
+
+- El cuerpo tendrá un único arreglo operations.
+- Cada elemento utilizará operation como discriminador UPSERT o DELETE y
+  data_type como discriminador HEART_RATE o STEPS.
+- El arreglo podrá mezclar tipos y operaciones.
+- El backend procesará las operaciones en el orden recibido dentro de la
+  semántica transaccional que se apruebe para el batch.
+- No se crearán endpoints separados para eliminaciones.
+- Android avanzará el ChangesToken correspondiente únicamente cuando todas las
+  operaciones enviadas hayan sido confirmadas por el backend.
+
+4.5.1. UPSERT de HEART_RATE aprobado
+
+- HEART_RATE utilizará un objeto record separado de operation y data_type.
+- Contrato aprobado:
+
+    {
+      "operation": "UPSERT",
+      "data_type": "HEART_RATE",
+      "record": {
+        "health_connect_record_id": "hc-heart-rate-001",
+        "last_modified_at": "2026-08-26T14:10:00Z",
+        "client_record_id": null,
+        "client_record_version": null,
+        "start_at": "2026-08-26T14:00:00Z",
+        "end_at": "2026-08-26T14:05:00Z",
+        "start_zone_offset_seconds": -18000,
+        "end_zone_offset_seconds": -18000,
+        "data_origin": "com.huami.watch.hmwatchmanager",
+        "recording_method": "AUTOMATICALLY_RECORDED",
+        "device": {
+          "manufacturer": "Amazfit",
+          "model": "GTR",
+          "type": "WATCH"
+        },
+        "samples": [
+          {
+            "occurred_at": "2026-08-26T14:00:00Z",
+            "beats_per_minute": 78
+          }
+        ],
+        "additional_metadata": {}
+      }
+    }
+
+- health_connect_record_id, last_modified_at, start_at, end_at, data_origin,
+  recording_method y samples serán obligatorios.
+- client_record_id, client_record_version, ambos offsets, device y
+  additional_metadata serán opcionales.
+- samples será obligatorio, pero podrá estar vacío si Health Connect entrega el
+  registro de esa forma.
+- El backend no rechazará muestras fuera del intervalo, desordenadas, repetidas
+  o con beats_per_minute fuera del rango habitual o documentado por Health
+  Connect.
+- recording_method será un enum cerrado: UNKNOWN, ACTIVELY_RECORDED,
+  AUTOMATICALLY_RECORDED o MANUAL_ENTRY.
+- source y unit no se recibirán del cliente. El backend asignará HEALTH_CONNECT y
+  beats/minute respectivamente.
+- El backend conservará el objeto record recibido como raw_payload_json sin
+  exigir que Android envíe una segunda copia.
+- DELETE de HEART_RATE no incluirá record:
+
+    {
+      "operation": "DELETE",
+      "data_type": "HEART_RATE",
+      "health_connect_record_id": "hc-heart-rate-001"
+    }
+
+4.5.2. UPSERT de STEPS aprobado
+
+- STEPS utilizará el mismo objeto record y reemplazará samples por count.
+- Contrato aprobado:
+
+    {
+      "operation": "UPSERT",
+      "data_type": "STEPS",
+      "record": {
+        "health_connect_record_id": "hc-steps-001",
+        "last_modified_at": "2026-08-26T14:10:00Z",
+        "client_record_id": null,
+        "client_record_version": null,
+        "start_at": "2026-08-26T13:00:00Z",
+        "end_at": "2026-08-26T14:00:00Z",
+        "start_zone_offset_seconds": -18000,
+        "end_zone_offset_seconds": -18000,
+        "data_origin": "com.huami.watch.hmwatchmanager",
+        "recording_method": "AUTOMATICALLY_RECORDED",
+        "device": {
+          "manufacturer": "Amazfit",
+          "model": "GTR",
+          "type": "WATCH"
+        },
+        "count": 842,
+        "additional_metadata": {}
+      }
+    }
+
+- health_connect_record_id, last_modified_at, start_at, end_at, data_origin,
+  recording_method y count serán obligatorios.
+- client_record_id, client_record_version, ambos offsets, device y
+  additional_metadata serán opcionales.
+- start_at y end_at deberán ser timestamps parseables, pero el backend no
+  rechazará intervalos vacíos o invertidos.
+- count será cualquier entero representable por i64; se aceptarán cero, valores
+  negativos y valores fuera del rango documentado por Health Connect.
+- source y unit no se recibirán del cliente. El backend asignará HEALTH_CONNECT y
+  count respectivamente.
+- El backend no calculará acumulados diarios durante la ingestión.
+- Cada intervalo se almacenará como un registro fuente separado y el objeto
+  record recibido se conservará como raw_payload_json.
+- La agregación y el tratamiento de posibles solapamientos entre distintos
+  data_origin se aplazarán a la fase de análisis.
+- DELETE de STEPS no incluirá record:
+
+    {
+      "operation": "DELETE",
+      "data_type": "STEPS",
+      "health_connect_record_id": "hc-steps-001"
+    }
+
+4.5.3. Semántica transaccional aprobada
+
+- DECISIÓN APROBADA: cada batch se procesará con semántica fail-all dentro de una
+  única transacción PostgreSQL.
+- Antes del commit deberán quedar persistidos coherentemente registros comunes,
+  datos especializados y tombstones.
+- Cualquier error de validación, dominio o persistencia producirá rollback del
+  batch completo.
+- Un error identificará, cuando sea posible, operation_index, data_type y
+  health_connect_record_id de la operación causante.
+- Un batch rechazado responderá mediante el código HTTP correspondiente y no
+  mediante una respuesta HTTP 200 parcialmente exitosa.
+- Las respuestas HTTP 200 no incluirán rejected. Cada resultado informará
+  ACCEPTED, UPDATED, DELETED o IGNORED.
+- Android no avanzará el ChangesToken ante una respuesta de error.
+- Android deberá corregir, aislar o descartar explícitamente una operación no
+  reintentable antes de reenviar las demás.
+
+4.5.4. Respuesta exitosa aprobada
+
+- Una respuesta HTTP 200 contendrá un arreglo results con exactamente un
+  elemento por cada operación recibida y en el mismo orden.
+- Cada resultado contendrá operation_index, data_type,
+  health_connect_record_id y status.
+- status será un enum cerrado: ACCEPTED, UPDATED, IGNORED o DELETED.
+- Contrato aprobado:
+
+    {
+      "results": [
+        {
+          "operation_index": 0,
+          "data_type": "HEART_RATE",
+          "health_connect_record_id": "hc-heart-rate-001",
+          "status": "ACCEPTED"
+        }
+      ]
+    }
+
+- Android verificará que results.length sea igual a operations.length y que cada
+  resultado corresponda a la operación enviada antes de confirmar el batch.
+- No se devolverán únicamente contadores ni colecciones separadas por estado.
+
+4.5.5. Límites iniciales aprobados
+
+- operations deberá contener entre 1 y 1000 elementos.
+- El request tendrá un límite de 10 MiB aplicado al contenido descomprimido.
+- additional_metadata tendrá un límite de 64 KiB serializados por registro.
+- No se impondrá inicialmente un máximo adicional de muestras por HeartRateRecord;
+  las muestras quedarán limitadas por el tamaño total del request.
+- Android dividirá una página de cambios en varios batches cuando exceda alguno
+  de los límites.
+- Un registro fuente individual no se dividirá entre batches porque debe conservar
+  su identidad y versión.
+- Un registro individual que exceda el límite se rechazará y deberá tratarse como
+  error no reintentable hasta corregir o revisar el dato.
+- Los límites se medirán con payloads reales durante el Sprint 3 y solo se
+  modificarán mediante una actualización explícita del contrato.
+
+4.5.6. Errores HTTP aprobados
+
+- Los errores de POST /health-data/batch tendrán code y error obligatorios.
+- operation_index, data_type y health_connect_record_id serán opcionales y se
+  incluirán cuando el error corresponda a una operación concreta.
+- Formato aprobado:
+
+    {
+      "code": "INVALID_OPERATION",
+      "error": "Heart rate sample is outside the record interval.",
+      "operation_index": 3,
+      "data_type": "HEART_RATE",
+      "health_connect_record_id": "hc-heart-rate-001"
+    }
+
+- Android tomará decisiones mediante HTTP y code; no interpretará el texto de
+  error.
+- Mapa aprobado:
+  - HTTP 400 EMPTY_BATCH para operations vacío;
+  - HTTP 400 BATCH_LIMIT_EXCEEDED para más de 1000 operaciones;
+  - HTTP 400 INVALID_OPERATION para operaciones estructuralmente imposibles de
+    procesar, no para anomalías de calidad del dato;
+  - HTTP 401 UNAUTHORIZED para JWT ausente, inválido o expirado;
+  - HTTP 403 FORBIDDEN para permisos insuficientes;
+  - HTTP 409 VERSION_CONFLICT para igual identidad y last_modified_at con
+    contenido diferente;
+  - HTTP 413 PAYLOAD_TOO_LARGE para límites de body o additional_metadata;
+  - HTTP 415 UNSUPPORTED_MEDIA_TYPE para contenido o compresión no soportados;
+  - HTTP 422 INVALID_JSON para JSON, enum, timestamp o estructura inválidos;
+  - HTTP 500 INTERNAL_ERROR para persistencia o infraestructura.
+- Este formato se aplicará al nuevo endpoint sin modificar automáticamente el
+  contrato de errores de las rutas existentes.
+
+4.6. Consulta temporal aprobada
+
+- DECISIÓN APROBADA: se utilizará un único endpoint de consulta:
+
+    GET /health-data
+
+- data_type, from y to serán parámetros obligatorios.
+- data_type aceptará inicialmente HEART_RATE o STEPS.
+- data_origin, time_basis, quality, limit y offset serán parámetros opcionales.
+- No se mezclarán distintos data_type dentro de una misma respuesta.
+- No se crearán endpoints separados por métrica.
+- DECISIÓN APROBADA: teacher consultará exclusivamente los datos asociados al sub
+  del JWT y no enviará teacher_id.
+- Admin podrá consultar datos de otro docente únicamente si envía teacher_id de
+  forma explícita.
+- Admin no podrá omitir teacher_id para realizar una consulta global implícita.
+- Un usuario con permisos teacher y admin consultará sus propios datos cuando no
+  envíe teacher_id y utilizará alcance administrativo cuando lo envíe.
+- DECISIÓN APROBADA: el rango de consulta utilizará semántica semiabierta
+  [from, to).
+- Se devolverán registros fuente completos que se superpongan con el rango:
+
+    record.start_at < to AND record.end_at > from
+
+- La respuesta conservará el intervalo, todas las muestras y el conteo originales
+  aunque una parte quede fuera de [from, to).
+- El endpoint no fragmentará registros ni distribuirá conteos de pasos.
+- El consumidor será responsable de recortar muestras o correlacionar intervalos
+  durante el análisis.
+- DECISIÓN APROBADA: time_basis aceptará OCCURRED o RECORDED y usará OCCURRED por
+  defecto.
+- Con time_basis=OCCURRED, from y to se aplicarán a la superposición del intervalo
+  fuente.
+- Con time_basis=RECORDED, from y to se aplicarán a recorded_at para recuperar
+  registros aunque sus timestamps originales sean anómalos.
+- DECISIÓN APROBADA: quality aceptará ALL, FLAGGED o UNFLAGGED y usará ALL por
+  defecto.
+- FLAGGED devolverá registros con al menos un quality_flag y UNFLAGGED devolverá
+  únicamente registros sin flags.
+- DECISIÓN APROBADA: la consulta usará limit y offset.
+- limit tendrá valor 100 por defecto y máximo 1000; offset tendrá valor 0 por
+  defecto y no podrá ser negativo.
+- El rango máximo permitido entre from y to será de 31 días.
+- Con time_basis=OCCURRED, el orden será estable y ascendente por start_at y
+  health_connect_record_id.
+- Con time_basis=RECORDED, el orden será estable y ascendente por recorded_at y
+  health_connect_record_id.
+- La respuesta tendrá items, limit y offset y no calculará total.
+- DECISIÓN APROBADA: la respuesta incluirá teacher_id y data_type una sola vez a
+  nivel superior, junto con items, limit y offset.
+- Cada item contendrá id interno, recorded_at generado por el servidor,
+  quality_flags y el objeto record con la misma representación utilizada durante
+  el UPSERT.
+- HEART_RATE devolverá todas las samples originales y STEPS devolverá count.
+- raw_payload_json no se expondrá como un segundo objeto porque corresponde a la
+  copia persistida de record y duplicaría la información.
+- Forma aprobada:
+
+    {
+      "teacher_id": "UUID",
+      "data_type": "HEART_RATE",
+      "items": [
+        {
+          "id": "UUID",
+          "recorded_at": "2026-08-26T14:12:00Z",
+          "quality_flags": [],
+          "record": {
+            "health_connect_record_id": "hc-heart-rate-001",
+            "last_modified_at": "2026-08-26T14:10:00Z",
+            "start_at": "2026-08-26T14:00:00Z",
+            "end_at": "2026-08-26T14:05:00Z",
+            "data_origin": "com.huami.watch.hmwatchmanager",
+            "recording_method": "AUTOMATICALLY_RECORDED",
+            "samples": [
+              {
+                "occurred_at": "2026-08-26T14:00:00Z",
+                "beats_per_minute": 78
+              }
+            ]
+          }
+        }
+      ],
+      "limit": 100,
+      "offset": 0
+    }
+- DECISIÓN REEMPLAZADA: no se rechazará un registro por valores fisiológicos,
+  intervalos, orden de muestras o timestamps anómalos.
+- start_at, end_at, occurred_at de cada muestra y last_modified_at deberán ser
+  parseables, pero podrán superar server_now + 5 minutos.
+- La diferencia respecto de server_now se conservará sin corrección.
+- No se impondrá un límite de antigüedad a los datos históricos recibidos.
+- recorded_at será generado por el servidor y no se utilizará como sustituto del
+  instante de ocurrencia.
+- El backend calculará quality_flags informativos sin modificar raw_payload_json.
+- DECISIÓN APROBADA: quality_flags se persistirá como TEXT[] NOT NULL DEFAULT
+  '{}'.
+- Los flags no se repetirán dentro del mismo registro y se ordenarán de forma
+  determinista antes de persistir.
+- PostgreSQL no tendrá un CHECK con una lista cerrada de flags; Domain mantendrá
+  los códigos conocidos para permitir evolución sin migrar la tabla por cada
+  indicador nuevo.
+- Como mínimo se contemplarán flags para:
+  - valor fisiológico fuera del rango documentado por Health Connect;
+  - intervalo vacío o invertido;
+  - muestra fuera del intervalo del registro;
+  - muestras no ordenadas;
+  - muestras repetidas según timestamp y valor;
+  - timestamp superior a server_now + 5 minutos;
+  - offset fuera del rango estándar de ZoneOffset.
+- La presencia de quality_flags no cambiará ACCEPTED o UPDATED ni producirá
+  rollback.
+- Solo se rechazarán JSON o tipos no parseables, campos obligatorios ausentes,
+  identidad ausente, enums desconocidos, números fuera de i64, límites de tamaño,
+  autorización y fallos de persistencia.
+- DECISIÓN APROBADA: la primera versión no aplicará expiración automática a los
+  registros fisiológicos ni a los tombstones.
+- Los datos crudos se conservarán con su granularidad completa mientras el
+  proyecto de investigación los requiera.
+- DeletionChange eliminará inmediatamente mediciones, muestras, detalle de pasos,
+  raw_payload_json y metadata del registro afectado y conservará únicamente el
+  tombstone mínimo aprobado.
+- Una eliminación integral autorizada del docente deberá borrar registros
+  comunes, datos especializados y tombstones.
+- Antes de producción se deberá documentar quién autoriza y ejecuta la eliminación
+  integral, además de la política institucional de retención y consentimiento.
+- Esta decisión técnica inicial no reemplaza obligaciones institucionales,
+  éticas o legales aplicables a los datos de investigación.
+
+
+5. SPRINT 0 — CIERRE DEL CONTRATO
+================================
+
+Objetivo: convertir requirements_v3.txt en un contrato implementable y probado
+por ejemplos antes de modificar código o base de datos.
+
+Incremento 0.1 — Granularidad y modelo temporal
+
+Estado: COMPLETADO.
+
+- [x] Aprobar el modelo de HeartRateRecord con múltiples muestras.
+- [x] Aprobar el modelo intervalar de StepsRecord.
+- [x] Definir start_at, end_at y occurred_at por tipo a nivel conceptual.
+- [x] Conservar start/end zone offsets como campos estructurados opcionales.
+- [x] Usar registro fuente común y tablas especializadas para muestras y pasos.
+
+Incremento 0.2 — Identidad y sincronización
+
+Estado: COMPLETADO.
+
+- [x] Usar UUID interno del backend y no generar record_id adicional en Android.
+- [x] Definir unicidad por teacher_id, data_type y health_connect_record_id.
+- [x] Conservar estructuradamente health_connect_record_id,
+      health_connect_last_modified_at, client_record_id y client_record_version.
+- [x] Definir upsert estricto mediante health_connect_last_modified_at.
+- [x] Usar DELETE y tombstone mínimo separado para eliminaciones de Health
+      Connect.
+- [x] Rechazar UPSERT y DELETE sin health_connect_record_id.
+
+Incremento 0.3 — Contrato HTTP
+
+Estado: COMPLETADO.
+
+- [x] Usar un arreglo operations con discriminadores operation y data_type.
+- [x] Definir JSON exacto para HEART_RATE.
+- [x] Definir JSON exacto para STEPS.
+- [x] Devolver results ordenado con estado por operación.
+- [x] Usar fail-all transaccional y no devolver rejected en HTTP 200.
+- [x] Limitar a 1000 operaciones, 10 MiB descomprimidos y 64 KiB de metadata por
+      registro.
+- [x] Usar errores estructurados con code estable y contexto opcional.
+
+Incremento 0.4 — Consultas, seguridad y retención
+
+Estado: COMPLETADO.
+
+- [x] Definir GET /health-data con data_type, from y to obligatorios.
+- [x] Limitar teacher al sub y exigir teacher_id explícito para alcance admin.
+- [x] Usar [from, to) y devolver registros completos que se superpongan.
+- [x] Permitir time_basis OCCURRED/RECORDED y filtro quality.
+- [x] Usar limit/offset, rango máximo de 31 días y orden estable ascendente.
+- [x] Reutilizar el objeto record en los items de respuesta.
+- [x] Aceptar anomalías semánticas y registrarlas mediante quality_flags.
+- [x] Persistir quality_flags como TEXT[] extensible.
+- [x] No aplicar expiración automática y soportar eliminación integral autorizada.
+- [x] Actualizar requirements_v3.txt con todas las decisiones aprobadas.
+
+Criterio de cierre:
+
+- [x] No quedan términos ambiguos que afecten DDL, DTOs o idempotencia.
+- [x] Existen ejemplos completos de request y response para ambos tipos.
+- [x] La semántica de actualización y eliminación está aprobada.
+
+
+6. SPRINT 1 — DOMAIN Y CONTRATOS DE APPLICATION
+===============================================
+
+Objetivo: modelar health sin SQLx ni dependencias sobre otro microservicio.
+
+Incremento 1.1 — Domain
+
+- [ ] Agregar el módulo domain::health sin mover domain::activity.
+- [ ] Implementar tipos cerrados para data_type, source y unit.
+- [ ] Implementar registro fuente, muestra de frecuencia cardíaca e intervalo de
+      pasos según el contrato aprobado.
+- [ ] Implementar validaciones estructurales y temporales puras.
+- [ ] Probar que valores negativos, intervalos anómalos, muestras fuera del
+      intervalo y otros problemas semánticos se persisten con quality_flags.
+- [ ] Probar que errores estructurales no almacenables sí se rechazan.
+
+Incremento 1.2 — Application
+
+- [ ] Agregar el módulo application::health sin SQLx.
+- [ ] Definir request/response del procesamiento de batch.
+- [ ] Definir contratos de repositorio para idempotencia, persistencia y consulta.
+- [ ] Implementar el caso de uso de ingestión.
+- [ ] Implementar repositorio in-memory para pruebas.
+- [ ] Probar batch vacío, duplicados, recepción desordenada y semántica
+      transaccional aprobada.
+
+Validación:
+
+- [ ] cargo check --tests.
+- [ ] cargo test -- --test-threads=1.
+- [ ] Domain y Application no dependen de SQLx.
+
+
+7. SPRINT 2 — ESQUEMA POSTGRESQL Y REPOSITORIO DE ESCRITURA
+==========================================================
+
+Objetivo: persistir batches con integridad, idempotencia y granularidad completa.
+
+Incremento 2.1 — DDL
+
+- [ ] Diseñar las tablas a partir del contrato cerrado; no copiar literalmente el
+      ejemplo conceptual de requirements_v3.txt.
+- [ ] Agregar claves primarias, foreign keys y checks de integridad estructural
+      sin rechazar anomalías semánticas observables.
+- [ ] Agregar unicidad para idempotencia y versión de origen.
+- [ ] Agregar índices orientados a teacher_id, data_type y tiempo.
+- [ ] Agregar timestamps generados por el servidor.
+- [ ] Documentar el DDL consolidado en docs/database/schema.sql.
+
+Incremento 2.2 — Repositorio PostgreSQL
+
+- [ ] Agregar modelos y mappers SQLx dentro de Infrastructure.
+- [ ] Implementar detección de registros ya procesados.
+- [ ] Implementar insert/upsert, borrado físico y tombstone según el contrato
+      aprobado.
+- [ ] Persistir cada batch en una única transacción fail-all.
+- [ ] No reutilizar código ni repositorios privados de Activity Tracking.
+
+Incremento 2.3 — Pruebas de integración
+
+- [ ] Persistencia de HeartRateRecord con todas sus muestras.
+- [ ] Persistencia de StepsRecord con intervalo y conteo originales.
+- [ ] Reenvío idempotente.
+- [ ] Actualización de versión, si está incluida en la primera entrega.
+- [ ] Eliminación, si está incluida en la primera entrega.
+- [ ] Rollback completo ante un registro estructuralmente no procesable o fallo de
+      persistencia.
+- [ ] Aislamiento por teacher_id.
+
+Validación:
+
+- [ ] cargo check --tests.
+- [ ] cargo test -- --test-threads=1.
+- [ ] Verificación directa de constraints e índices en PostgreSQL.
+
+
+8. SPRINT 3 — POST /HEALTH-DATA/BATCH
+====================================
+
+Objetivo: exponer la ingestión autenticada sin afectar activity-events.
+
+Incremento 3.1 — DTOs y mapping
+
+- [ ] Agregar DTOs HTTP con deny_unknown_fields donde sea compatible con
+      metadata_json.
+- [ ] Implementar discriminación explícita entre HEART_RATE y STEPS.
+- [ ] Derivar teacher_id exclusivamente de JWT sub.
+- [ ] Rechazar únicamente identidades, enums y timestamps no parseables; aceptar
+      valores e intervalos semánticamente anómalos con quality_flags.
+- [ ] Limitar cantidad de elementos y tamaño según el Sprint 0.
+
+Incremento 3.2 — Handler y router
+
+- [ ] Registrar POST /health-data/batch.
+- [ ] Exigir permiso teacher o el permiso aprobado.
+- [ ] Mapear errores a 400, 401/403, 409, 422 y 500 sin exponer SQL.
+- [ ] Conectar el handler con el caso de uso de Application y el repositorio
+      PostgreSQL.
+
+Incremento 3.3 — Pruebas HTTP
+
+- [ ] Batch HEART_RATE válido.
+- [ ] Batch STEPS válido.
+- [ ] Batch mixto, si el contrato lo permite.
+- [ ] Reenvío idempotente.
+- [ ] Suplantación de teacher_id imposible.
+- [ ] Payload y tipo desconocidos rechazados.
+- [ ] Rollback o aceptación parcial según la decisión aprobada.
+- [ ] activity-events/batch conserva su comportamiento existente.
+
+Validación:
+
+- [ ] cargo check --tests.
+- [ ] cargo test -- --test-threads=1.
+- [ ] Prueba manual con JWT y PostgreSQL.
+
+
+9. SPRINT 4 — CONSULTA TEMPORAL
+==============================
+
+Objetivo: consultar datos propios por tipo y rango sin exponer registros de otro
+docente.
+
+Incremento 4.1 — Contrato de consulta
+
+- [ ] Implementar query y modelos de respuesta en Application.
+- [ ] Aplicar intervalo [from, to).
+- [ ] Exigir from y to y limitar el rango máximo consultable.
+- [ ] Definir filtros por data_type y origen aprobados.
+- [ ] Implementar limit, offset y orden temporal estable.
+
+Incremento 4.2 — PostgreSQL
+
+- [ ] Implementar consulta indexada por teacher_id, data_type y tiempo.
+- [ ] Recuperar HEART_RATE sin perder muestras.
+- [ ] Recuperar STEPS sin alterar sus intervalos ni conteos.
+- [ ] Aplicar aislamiento por teacher_id desde la consulta.
+
+Incremento 4.3 — HTTP
+
+- [ ] Registrar GET /health-data.
+- [ ] Teacher consulta únicamente el sub autenticado.
+- [ ] Implementar acceso de admin solo si fue aprobado en Sprint 0.
+- [ ] Probar rangos inválidos, paginación, orden y ausencia de resultados.
+
+Validación:
+
+- [ ] EXPLAIN del patrón principal confirma uso del índice esperado.
+- [ ] cargo check --tests.
+- [ ] cargo test -- --test-threads=1.
+
+
+10. SPRINT 5 — CORRELACIÓN CON SESIONES Y SEGMENTOS
+===================================================
+
+Objetivo: correlacionar datasets mediante contratos externos sin acoplar este
+servicio al agregado ActivitySession ni a su base de datos.
+
+Incremento 5.1 — Correlación con sesión
+
+- [ ] Aprobar endpoint o parámetros exactos para consultar por session_id.
+- [ ] Verificar propiedad de la sesión y del dato mediante teacher_id.
+- [ ] Aplicar el intervalo aprobado a sesiones cerradas.
+- [ ] Definir comportamiento para sesiones Started o Paused sin ended_at.
+- [ ] Probar sesión ajena, inexistente, cancelada, abierta y completada.
+
+Incremento 5.2 — Correlación con segmento
+
+- [ ] Aprobar endpoint o parámetros exactos para consultar por segment_id.
+- [ ] Aplicar intervalos semiabiertos para evitar duplicar muestras en fronteras
+      contiguas.
+- [ ] No repartir conteos de STEPS entre segmentos sin método aprobado.
+- [ ] Probar fronteras, segmentos contiguos, abiertos y superpuestos históricos.
+
+Incremento 5.3 — Resultado de investigación
+
+- [ ] Definir si la API devuelve datos crudos, métricas agregadas o ambos.
+- [ ] Mantener los datos crudos como fuente autoritativa.
+- [ ] Si se agregan métricas, documentar fórmula, unidad y ventana temporal.
+
+Validación:
+
+- [ ] cargo check --tests.
+- [ ] cargo test -- --test-threads=1.
+- [ ] Resultados verificados con fixtures de fronteras temporales.
+
+
+11. SPRINT 6 — SINCRONIZACIÓN DE CAMBIOS Y CIERRE
+=================================================
+
+Objetivo: completar la fidelidad de sincronización y validar requisitos no
+funcionales.
+
+Incremento 6.1 — Cambios de origen
+
+- [ ] Validar integralmente las versiones posteriores y eliminaciones aprobadas
+      desde el Sprint 0.
+- [ ] Conservar trazabilidad de creación, modificación, recepción y eliminación.
+- [ ] Probar eventos de cambio fuera de orden y reintentos.
+
+Incremento 6.2 — Seguridad y operación
+
+- [ ] Verificar que ningún endpoint acepte teacher_id de ingestión como autoridad.
+- [ ] Revisar exposición de device y metadata_json.
+- [ ] Aplicar política aprobada de retención/eliminación.
+- [ ] Verificar límites de batch, rango de consulta y tamaño de metadata.
+- [ ] Registrar errores operativos sin registrar payload fisiológico sensible.
+
+Incremento 6.3 — Documentación y cierre
+
+- [ ] Actualizar requirements_v3.txt con el contrato final.
+- [ ] Documentar requests, responses, errores e idempotencia para Android.
+- [ ] Documentar DDL e índices reales.
+- [ ] Ejecutar pruebas unitarias, integración PostgreSQL y HTTP.
+- [ ] Ejecutar git diff --check.
+- [ ] Marcar cada sprint como completado únicamente después de sus validaciones.
+
+
+12. ORDEN DE IMPLEMENTACIÓN
+===========================
+
+    Sprint 0: contrato y decisiones bloqueantes
+        -> Sprint 1: Domain y Application
+        -> Sprint 2: PostgreSQL
+        -> Sprint 3: ingestión HTTP
+        -> Sprint 4: consulta temporal
+        -> Sprint 5: correlación
+        -> Sprint 6: cambios, seguridad y cierre
+
+No iniciar Sprint 1 mientras Sprint 0 conserve decisiones que cambien el DDL,
+los DTOs o la semántica de idempotencia.
+
+
+13. DEFINICIÓN GLOBAL DE TERMINADO
+==================================
+
+- [ ] HEART_RATE conserva todas las muestras entregadas por Health Connect.
+- [ ] STEPS conserva sus intervalos y conteos sin agregación previa.
+- [ ] Los reintentos no crean duplicados.
+- [ ] Las versiones y eliminaciones siguen la semántica aprobada.
+- [ ] teacher_id procede del JWT y existe aislamiento entre docentes.
+- [ ] Los batches cumplen la transacción o aceptación parcial aprobada.
+- [ ] Las consultas usan intervalos y paginación documentados.
+- [ ] La correlación no duplica muestras en fronteras temporales.
+- [ ] activity-events/batch y los tests existentes continúan funcionando.
+- [ ] docs/database/schema.sql coincide con PostgreSQL.
+- [ ] cargo test -- --test-threads=1 finaliza sin fallos.
+- [ ] git diff --check no reporta errores.

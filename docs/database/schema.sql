@@ -1,0 +1,1 @@
+-- El esquema PostgreSQL se definirá en el Sprint 2 de roadmap_v3.txt.
