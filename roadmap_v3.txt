@@ -707,30 +707,34 @@ Objetivo: modelar health sin SQLx ni dependencias sobre otro microservicio.
 
 Incremento 1.1 — Domain
 
-- [ ] Agregar el módulo domain::health sin mover domain::activity.
-- [ ] Implementar tipos cerrados para data_type, source y unit.
-- [ ] Implementar registro fuente, muestra de frecuencia cardíaca e intervalo de
+Estado: COMPLETADO.
+
+- [x] Agregar el módulo domain::health sin mover domain::activity.
+- [x] Implementar tipos cerrados para data_type, source y unit.
+- [x] Implementar registro fuente, muestra de frecuencia cardíaca e intervalo de
       pasos según el contrato aprobado.
-- [ ] Implementar validaciones estructurales y temporales puras.
-- [ ] Probar que valores negativos, intervalos anómalos, muestras fuera del
+- [x] Implementar validaciones estructurales y temporales puras.
+- [x] Probar que valores negativos, intervalos anómalos, muestras fuera del
       intervalo y otros problemas semánticos se persisten con quality_flags.
-- [ ] Probar que errores estructurales no almacenables sí se rechazan.
+- [x] Probar que errores estructurales no almacenables sí se rechazan.
 
 Incremento 1.2 — Application
 
-- [ ] Agregar el módulo application::health sin SQLx.
-- [ ] Definir request/response del procesamiento de batch.
-- [ ] Definir contratos de repositorio para idempotencia, persistencia y consulta.
-- [ ] Implementar el caso de uso de ingestión.
-- [ ] Implementar repositorio in-memory para pruebas.
-- [ ] Probar batch vacío, duplicados, recepción desordenada y semántica
+Estado: COMPLETADO.
+
+- [x] Agregar el módulo application::health sin SQLx.
+- [x] Definir request/response del procesamiento de batch.
+- [x] Definir contratos de repositorio para idempotencia, persistencia y consulta.
+- [x] Implementar el caso de uso de ingestión.
+- [x] Implementar repositorio in-memory para pruebas.
+- [x] Probar batch vacío, duplicados, recepción desordenada y semántica
       transaccional aprobada.
 
 Validación:
 
-- [ ] cargo check --tests.
-- [ ] cargo test -- --test-threads=1.
-- [ ] Domain y Application no dependen de SQLx.
+- [x] cargo check --tests.
+- [x] cargo test -- --test-threads=1.
+- [x] Domain y Application no dependen de SQLx.
 
 
 7. SPRINT 2 — ESQUEMA POSTGRESQL Y REPOSITORIO DE ESCRITURA
@@ -740,40 +744,44 @@ Objetivo: persistir batches con integridad, idempotencia y granularidad completa
 
 Incremento 2.1 — DDL
 
-- [ ] Diseñar las tablas a partir del contrato cerrado; no copiar literalmente el
+Estado: COMPLETADO.
+
+- [x] Diseñar las tablas a partir del contrato cerrado; no copiar literalmente el
       ejemplo conceptual de requirements_v3.txt.
-- [ ] Agregar claves primarias, foreign keys y checks de integridad estructural
+- [x] Agregar claves primarias, foreign keys y checks de integridad estructural
       sin rechazar anomalías semánticas observables.
-- [ ] Agregar unicidad para idempotencia y versión de origen.
-- [ ] Agregar índices orientados a teacher_id, data_type y tiempo.
-- [ ] Agregar timestamps generados por el servidor.
-- [ ] Documentar el DDL consolidado en docs/database/schema.sql.
+- [x] Agregar unicidad para idempotencia y versión de origen.
+- [x] Agregar índices orientados a teacher_id, data_type y tiempo.
+- [x] Agregar timestamps generados por el servidor.
+- [x] Documentar el DDL consolidado en docs/database/schema.sql.
 
 Incremento 2.2 — Repositorio PostgreSQL
 
-- [ ] Agregar modelos y mappers SQLx dentro de Infrastructure.
-- [ ] Implementar detección de registros ya procesados.
-- [ ] Implementar insert/upsert, borrado físico y tombstone según el contrato
+Estado: COMPLETADO.
+
+- [x] Agregar modelos y mappers SQLx dentro de Infrastructure.
+- [x] Implementar detección de registros ya procesados.
+- [x] Implementar insert/upsert, borrado físico y tombstone según el contrato
       aprobado.
-- [ ] Persistir cada batch en una única transacción fail-all.
-- [ ] No reutilizar código ni repositorios privados de Activity Tracking.
+- [x] Persistir cada batch en una única transacción fail-all.
+- [x] No reutilizar código ni repositorios privados de Activity Tracking.
 
 Incremento 2.3 — Pruebas de integración
 
-- [ ] Persistencia de HeartRateRecord con todas sus muestras.
-- [ ] Persistencia de StepsRecord con intervalo y conteo originales.
-- [ ] Reenvío idempotente.
-- [ ] Actualización de versión, si está incluida en la primera entrega.
-- [ ] Eliminación, si está incluida en la primera entrega.
-- [ ] Rollback completo ante un registro estructuralmente no procesable o fallo de
+- [x] Persistencia de HeartRateRecord con todas sus muestras.
+- [x] Persistencia de StepsRecord con intervalo y conteo originales.
+- [x] Reenvío idempotente.
+- [x] Actualización de versión, si está incluida en la primera entrega.
+- [x] Eliminación, si está incluida en la primera entrega.
+- [x] Rollback completo ante un registro estructuralmente no procesable o fallo de
       persistencia.
-- [ ] Aislamiento por teacher_id.
+- [x] Aislamiento por teacher_id.
 
 Validación:
 
-- [ ] cargo check --tests.
-- [ ] cargo test -- --test-threads=1.
-- [ ] Verificación directa de constraints e índices en PostgreSQL.
+- [x] cargo check --tests.
+- [x] cargo test -- --test-threads=1.
+- [x] Verificación directa de constraints e índices en PostgreSQL.
 
 
 8. SPRINT 3 — POST /HEALTH-DATA/BATCH
@@ -783,38 +791,44 @@ Objetivo: exponer la ingestión autenticada sin afectar activity-events.
 
 Incremento 3.1 — DTOs y mapping
 
-- [ ] Agregar DTOs HTTP con deny_unknown_fields donde sea compatible con
+Estado: COMPLETADO.
+
+- [x] Agregar DTOs HTTP con deny_unknown_fields donde sea compatible con
       metadata_json.
-- [ ] Implementar discriminación explícita entre HEART_RATE y STEPS.
-- [ ] Derivar teacher_id exclusivamente de JWT sub.
-- [ ] Rechazar únicamente identidades, enums y timestamps no parseables; aceptar
+- [x] Implementar discriminación explícita entre HEART_RATE y STEPS.
+- [x] Derivar teacher_id exclusivamente de JWT sub.
+- [x] Rechazar únicamente identidades, enums y timestamps no parseables; aceptar
       valores e intervalos semánticamente anómalos con quality_flags.
-- [ ] Limitar cantidad de elementos y tamaño según el Sprint 0.
+- [x] Limitar cantidad de elementos y tamaño según el Sprint 0.
 
 Incremento 3.2 — Handler y router
 
-- [ ] Registrar POST /health-data/batch.
-- [ ] Exigir permiso teacher o el permiso aprobado.
-- [ ] Mapear errores a 400, 401/403, 409, 422 y 500 sin exponer SQL.
-- [ ] Conectar el handler con el caso de uso de Application y el repositorio
+Estado: COMPLETADO.
+
+- [x] Registrar POST /health-data/batch.
+- [x] Exigir permiso teacher o el permiso aprobado.
+- [x] Mapear errores a 400, 401/403, 409, 422 y 500 sin exponer SQL.
+- [x] Conectar el handler con el caso de uso de Application y el repositorio
       PostgreSQL.
 
 Incremento 3.3 — Pruebas HTTP
 
-- [ ] Batch HEART_RATE válido.
-- [ ] Batch STEPS válido.
-- [ ] Batch mixto, si el contrato lo permite.
-- [ ] Reenvío idempotente.
-- [ ] Suplantación de teacher_id imposible.
-- [ ] Payload y tipo desconocidos rechazados.
-- [ ] Rollback o aceptación parcial según la decisión aprobada.
-- [ ] activity-events/batch conserva su comportamiento existente.
+Estado: COMPLETADO.
+
+- [x] Batch HEART_RATE válido.
+- [x] Batch STEPS válido.
+- [x] Batch mixto, si el contrato lo permite.
+- [x] Reenvío idempotente.
+- [x] Suplantación de teacher_id imposible.
+- [x] Payload y tipo desconocidos rechazados.
+- [x] Rollback o aceptación parcial según la decisión aprobada.
+- [x] activity-events/batch conserva su comportamiento existente.
 
 Validación:
 
-- [ ] cargo check --tests.
-- [ ] cargo test -- --test-threads=1.
-- [ ] Prueba manual con JWT y PostgreSQL.
+- [x] cargo check --tests.
+- [x] cargo test -- --test-threads=1.
+- [x] Prueba manual con JWT y PostgreSQL.
 
 
 9. SPRINT 4 — CONSULTA TEMPORAL

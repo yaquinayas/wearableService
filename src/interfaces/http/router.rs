@@ -1,15 +1,23 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::FromRef, http::StatusCode, response::IntoResponse, routing::get, Json, Router,
+    extract::{DefaultBodyLimit, FromRef},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
 };
 use serde::Serialize;
 
-use crate::application::auth::TokenValidator;
+use crate::{
+    application::{auth::TokenValidator, health::HealthDataRepository},
+    interfaces::http::health::post_batch,
+};
 
 #[derive(Clone)]
 pub struct AppState {
     pub token_validator: Arc<dyn TokenValidator>,
+    pub health_repository: Arc<dyn HealthDataRepository>,
     pub teacher_permission_id: String,
     pub admin_permission_id: String,
 }
@@ -29,6 +37,10 @@ struct ErrorResponse {
 pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route(
+            "/health-data/batch",
+            post(post_batch).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
         .fallback(not_found)
         .with_state(state)
 }

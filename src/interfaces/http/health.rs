@@ -1,0 +1,704 @@
+use axum::{
+    extract::{rejection::JsonRejection, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    application::health::{
+        BatchOperation, BatchOperationStatus, DeleteHealthData, ProcessBatchError,
+        ProcessBatchRequest, ProcessHealthDataBatch,
+    },
+    domain::health::{
+        Device, HealthDataRecord, HealthDataType, HealthRecordData, HeartRateRecord,
+        HeartRateSample, NewHealthDataRecord, RecordingMethod, StepsRecord,
+    },
+    interfaces::http::router::AppState,
+    presentation::middleware::auth::AuthExtractor,
+};
+
+const MAX_METADATA_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRequestDto {
+    operations: Vec<OperationDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationDto {
+    operation: OperationKindDto,
+    data_type: DataTypeDto,
+    #[serde(default)]
+    health_connect_record_id: Option<String>,
+    #[serde(default)]
+    record: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum OperationKindDto {
+    Upsert,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum DataTypeDto {
+    HeartRate,
+    Steps,
+}
+
+impl From<DataTypeDto> for HealthDataType {
+    fn from(value: DataTypeDto) -> Self {
+        match value {
+            DataTypeDto::HeartRate => Self::HeartRate,
+            DataTypeDto::Steps => Self::Steps,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CommonRecordDto {
+    health_connect_record_id: String,
+    last_modified_at: DateTime<Utc>,
+    #[serde(default)]
+    client_record_id: Option<String>,
+    #[serde(default)]
+    client_record_version: Option<i64>,
+    start_at: DateTime<Utc>,
+    end_at: DateTime<Utc>,
+    #[serde(default)]
+    start_zone_offset_seconds: Option<i32>,
+    #[serde(default)]
+    end_zone_offset_seconds: Option<i32>,
+    data_origin: String,
+    recording_method: RecordingMethodDto,
+    #[serde(default)]
+    device: Option<DeviceDto>,
+    #[serde(default = "empty_object")]
+    additional_metadata: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeartRateRecordDto {
+    #[serde(flatten)]
+    common: CommonRecordDto,
+    samples: Vec<HeartRateSampleDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepsRecordDto {
+    #[serde(flatten)]
+    common: CommonRecordDto,
+    count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeartRateSampleDto {
+    occurred_at: DateTime<Utc>,
+    beats_per_minute: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceDto {
+    #[serde(default)]
+    manufacturer: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(rename = "type", default)]
+    device_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum RecordingMethodDto {
+    Unknown,
+    ActivelyRecorded,
+    AutomaticallyRecorded,
+    ManualEntry,
+}
+
+impl From<RecordingMethodDto> for RecordingMethod {
+    fn from(value: RecordingMethodDto) -> Self {
+        match value {
+            RecordingMethodDto::Unknown => Self::Unknown,
+            RecordingMethodDto::ActivelyRecorded => Self::ActivelyRecorded,
+            RecordingMethodDto::AutomaticallyRecorded => Self::AutomaticallyRecorded,
+            RecordingMethodDto::ManualEntry => Self::ManualEntry,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchResponseDto {
+    results: Vec<OperationResultDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct OperationResultDto {
+    operation_index: usize,
+    data_type: &'static str,
+    health_connect_record_id: String,
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorResponseDto {
+    code: &'static str,
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health_connect_record_id: Option<String>,
+}
+
+pub async fn post_batch(
+    State(state): State<AppState>,
+    AuthExtractor(user): AuthExtractor,
+    payload: Result<Json<BatchRequestDto>, JsonRejection>,
+) -> Response {
+    if !user.has_permission(&state.teacher_permission_id) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "Permiso insuficiente.",
+            None,
+        )
+        .into_response();
+    }
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            let (status, code) = match rejection.status() {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE")
+                }
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE")
+                }
+                _ => (StatusCode::UNPROCESSABLE_ENTITY, "INVALID_JSON"),
+            };
+            return error(status, code, rejection.body_text(), None).into_response();
+        }
+    };
+    if payload.operations.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "EMPTY_BATCH",
+            "El batch debe contener al menos una operación.",
+            None,
+        )
+        .into_response();
+    }
+    if payload.operations.len() > crate::application::health::MAX_BATCH_OPERATIONS {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "BATCH_LIMIT_EXCEEDED",
+            "El batch supera 1000 operaciones.",
+            None,
+        )
+        .into_response();
+    }
+
+    let server_now = Utc::now();
+    let mut operations = Vec::with_capacity(payload.operations.len());
+    for (index, operation) in payload.operations.into_iter().enumerate() {
+        match map_operation(operation, user.user_id, server_now) {
+            Ok(operation) => operations.push(operation),
+            Err(mapping_error) => return mapping_error.with_index(index).into_response(),
+        }
+    }
+
+    let use_case = ProcessHealthDataBatch::new(state.health_repository.clone());
+    match use_case.execute(ProcessBatchRequest { operations }).await {
+        Ok(response) => Json(BatchResponseDto {
+            results: response
+                .results
+                .into_iter()
+                .map(|result| OperationResultDto {
+                    operation_index: result.operation_index,
+                    data_type: data_type_code(result.data_type),
+                    health_connect_record_id: result.health_connect_record_id,
+                    status: status_code(result.status),
+                })
+                .collect(),
+        })
+        .into_response(),
+        Err(batch_error) => map_batch_error(batch_error).into_response(),
+    }
+}
+
+fn map_operation(
+    dto: OperationDto,
+    teacher_id: Uuid,
+    server_now: DateTime<Utc>,
+) -> Result<BatchOperation, ErrorResponse> {
+    match dto.operation {
+        OperationKindDto::Delete => {
+            if dto.record.is_some() {
+                return Err(invalid_operation(
+                    "DELETE no puede incluir record.",
+                    dto.data_type,
+                    dto.health_connect_record_id,
+                ));
+            }
+            let id = dto
+                .health_connect_record_id
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    invalid_operation(
+                        "DELETE requiere health_connect_record_id.",
+                        dto.data_type,
+                        None,
+                    )
+                })?;
+            Ok(BatchOperation::Delete(DeleteHealthData {
+                teacher_id,
+                data_type: dto.data_type.into(),
+                health_connect_record_id: id,
+                deleted_at: server_now,
+            }))
+        }
+        OperationKindDto::Upsert => {
+            if dto.health_connect_record_id.is_some() {
+                return Err(invalid_operation(
+                    "UPSERT debe incluir la identidad dentro de record.",
+                    dto.data_type,
+                    dto.health_connect_record_id,
+                ));
+            }
+            let raw = dto
+                .record
+                .ok_or_else(|| invalid_operation("UPSERT requiere record.", dto.data_type, None))?;
+            let record = match dto.data_type {
+                DataTypeDto::HeartRate => {
+                    let parsed: HeartRateRecordDto =
+                        serde_json::from_value(raw.clone()).map_err(|error| {
+                            invalid_json(error.to_string(), dto.data_type, record_id(&raw))
+                        })?;
+                    build_record(
+                        teacher_id,
+                        server_now,
+                        raw,
+                        parsed.common,
+                        HealthRecordData::HeartRate(HeartRateRecord {
+                            samples: parsed
+                                .samples
+                                .into_iter()
+                                .map(|sample| HeartRateSample {
+                                    occurred_at: sample.occurred_at,
+                                    beats_per_minute: sample.beats_per_minute,
+                                })
+                                .collect(),
+                        }),
+                    )?
+                }
+                DataTypeDto::Steps => {
+                    let parsed: StepsRecordDto =
+                        serde_json::from_value(raw.clone()).map_err(|error| {
+                            invalid_json(error.to_string(), dto.data_type, record_id(&raw))
+                        })?;
+                    build_record(
+                        teacher_id,
+                        server_now,
+                        raw,
+                        parsed.common,
+                        HealthRecordData::Steps(StepsRecord {
+                            count: parsed.count,
+                        }),
+                    )?
+                }
+            };
+            Ok(BatchOperation::Upsert(record))
+        }
+    }
+}
+
+fn build_record(
+    teacher_id: Uuid,
+    server_now: DateTime<Utc>,
+    raw: Value,
+    common: CommonRecordDto,
+    data: HealthRecordData,
+) -> Result<HealthDataRecord, ErrorResponse> {
+    let data_type = data.data_type();
+    if serde_json::to_vec(&common.additional_metadata)
+        .map_or(true, |encoded| encoded.len() > MAX_METADATA_BYTES)
+    {
+        return Err(ErrorResponse {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            body: ErrorResponseDto {
+                code: "PAYLOAD_TOO_LARGE",
+                error: "additional_metadata supera 64 KiB.".to_string(),
+                operation_index: None,
+                data_type: Some(data_type_code(data_type)),
+                health_connect_record_id: Some(common.health_connect_record_id),
+            },
+        });
+    }
+    let device = common.device.map(|device| Device {
+        manufacturer: device.manufacturer,
+        model: device.model,
+        device_type: device.device_type,
+    });
+    HealthDataRecord::new(
+        NewHealthDataRecord {
+            id: Uuid::new_v4(),
+            teacher_id,
+            health_connect_record_id: common.health_connect_record_id,
+            health_connect_last_modified_at: common.last_modified_at,
+            client_record_id: common.client_record_id,
+            client_record_version: common.client_record_version,
+            start_at: common.start_at,
+            end_at: common.end_at,
+            start_zone_offset_seconds: common.start_zone_offset_seconds,
+            end_zone_offset_seconds: common.end_zone_offset_seconds,
+            data_origin: common.data_origin,
+            recording_method: common.recording_method.into(),
+            device,
+            metadata_json: common.additional_metadata,
+            raw_payload_json: raw,
+            data,
+        },
+        server_now,
+    )
+    .map_err(|domain_error| ErrorResponse {
+        status: StatusCode::BAD_REQUEST,
+        body: ErrorResponseDto {
+            code: "INVALID_OPERATION",
+            error: domain_error.to_string(),
+            operation_index: None,
+            data_type: Some(data_type_code(data_type)),
+            health_connect_record_id: None,
+        },
+    })
+}
+
+struct ErrorResponse {
+    status: StatusCode,
+    body: ErrorResponseDto,
+}
+impl ErrorResponse {
+    fn with_index(mut self, index: usize) -> Self {
+        self.body.operation_index = Some(index);
+        self
+    }
+}
+impl IntoResponse for ErrorResponse {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+fn error(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+    operation_index: Option<usize>,
+) -> ErrorResponse {
+    ErrorResponse {
+        status,
+        body: ErrorResponseDto {
+            code,
+            error: message.into(),
+            operation_index,
+            data_type: None,
+            health_connect_record_id: None,
+        },
+    }
+}
+fn invalid_operation(
+    message: impl Into<String>,
+    data_type: DataTypeDto,
+    id: Option<String>,
+) -> ErrorResponse {
+    ErrorResponse {
+        status: StatusCode::BAD_REQUEST,
+        body: ErrorResponseDto {
+            code: "INVALID_OPERATION",
+            error: message.into(),
+            operation_index: None,
+            data_type: Some(data_type_code(data_type.into())),
+            health_connect_record_id: id,
+        },
+    }
+}
+fn invalid_json(message: String, data_type: DataTypeDto, id: Option<String>) -> ErrorResponse {
+    ErrorResponse {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        body: ErrorResponseDto {
+            code: "INVALID_JSON",
+            error: message,
+            operation_index: None,
+            data_type: Some(data_type_code(data_type.into())),
+            health_connect_record_id: id,
+        },
+    }
+}
+fn record_id(value: &Value) -> Option<String> {
+    value
+        .get("health_connect_record_id")?
+        .as_str()
+        .map(str::to_string)
+}
+fn empty_object() -> Value {
+    serde_json::json!({})
+}
+fn data_type_code(value: HealthDataType) -> &'static str {
+    match value {
+        HealthDataType::HeartRate => "HEART_RATE",
+        HealthDataType::Steps => "STEPS",
+    }
+}
+fn status_code(value: BatchOperationStatus) -> &'static str {
+    match value {
+        BatchOperationStatus::Accepted => "ACCEPTED",
+        BatchOperationStatus::Updated => "UPDATED",
+        BatchOperationStatus::Ignored => "IGNORED",
+        BatchOperationStatus::Deleted => "DELETED",
+    }
+}
+
+fn map_batch_error(value: ProcessBatchError) -> ErrorResponse {
+    match value {
+        ProcessBatchError::EmptyBatch => error(
+            StatusCode::BAD_REQUEST,
+            "EMPTY_BATCH",
+            value.to_string(),
+            None,
+        ),
+        ProcessBatchError::BatchLimitExceeded { .. } => error(
+            StatusCode::BAD_REQUEST,
+            "BATCH_LIMIT_EXCEEDED",
+            value.to_string(),
+            None,
+        ),
+        ProcessBatchError::Persistence => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "No fue posible persistir el batch.",
+            None,
+        ),
+        ProcessBatchError::VersionConflict {
+            operation_index,
+            data_type,
+            health_connect_record_id,
+        } => ErrorResponse {
+            status: StatusCode::CONFLICT,
+            body: ErrorResponseDto {
+                code: "VERSION_CONFLICT",
+                error: "La misma versión contiene datos diferentes.".to_string(),
+                operation_index: Some(operation_index),
+                data_type: Some(data_type_code(data_type)),
+                health_connect_record_id: Some(health_connect_record_id),
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        application::{
+            auth::{AuthError, TokenValidator},
+            health::InMemoryHealthDataRepository,
+        },
+        domain::auth::AuthUser,
+        interfaces::http::router::{create_router, AppState},
+    };
+
+    struct TestTokenValidator {
+        teacher_id: Uuid,
+        permissions: Vec<String>,
+    }
+
+    #[async_trait]
+    impl TokenValidator for TestTokenValidator {
+        async fn validate(&self, _token: &str) -> Result<AuthUser, AuthError> {
+            Ok(AuthUser {
+                user_id: self.teacher_id,
+                email: "teacher@example.test".to_string(),
+                perms: self.permissions.clone(),
+            })
+        }
+    }
+
+    fn app(permissions: Vec<String>) -> axum::Router {
+        create_router(AppState {
+            token_validator: Arc::new(TestTokenValidator {
+                teacher_id: Uuid::new_v4(),
+                permissions,
+            }),
+            health_repository: Arc::new(InMemoryHealthDataRepository::default()),
+            teacher_permission_id: "teacher".to_string(),
+            admin_permission_id: "admin".to_string(),
+        })
+    }
+
+    async fn post(router: axum::Router, body: Value) -> (StatusCode, Value) {
+        let response = router
+            .oneshot(
+                Request::post("/health-data/batch")
+                    .header("authorization", "Bearer valid-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn accepts_a_mixed_batch_and_preserves_result_order() {
+        let body = json!({"operations": [
+            {
+                "operation": "UPSERT", "data_type": "HEART_RATE",
+                "record": {
+                    "health_connect_record_id": "hr-1", "last_modified_at": "2026-08-26T14:10:00Z",
+                    "start_at": "2026-08-26T14:00:00Z", "end_at": "2026-08-26T14:05:00Z",
+                    "data_origin": "test.origin", "recording_method": "AUTOMATICALLY_RECORDED",
+                    "samples": [{"occurred_at": "2026-08-26T14:01:00Z", "beats_per_minute": 78}]
+                }
+            },
+            {
+                "operation": "UPSERT", "data_type": "STEPS",
+                "record": {
+                    "health_connect_record_id": "steps-1", "last_modified_at": "2026-08-26T14:10:00Z",
+                    "start_at": "2026-08-26T13:00:00Z", "end_at": "2026-08-26T14:00:00Z",
+                    "data_origin": "test.origin", "recording_method": "AUTOMATICALLY_RECORDED", "count": 842
+                }
+            }
+        ]});
+        let (status, response) = post(app(vec!["teacher".to_string()]), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["results"][0]["data_type"], "HEART_RATE");
+        assert_eq!(response["results"][1]["data_type"], "STEPS");
+        assert_eq!(response["results"][0]["status"], "ACCEPTED");
+    }
+
+    #[tokio::test]
+    async fn rejects_teacher_id_in_the_request_body() {
+        let body = json!({"operations": [{
+            "operation": "UPSERT", "data_type": "STEPS",
+            "record": {
+                "teacher_id": Uuid::new_v4(), "health_connect_record_id": "steps-1",
+                "last_modified_at": "2026-08-26T14:10:00Z", "start_at": "2026-08-26T13:00:00Z",
+                "end_at": "2026-08-26T14:00:00Z", "data_origin": "test.origin",
+                "recording_method": "UNKNOWN", "count": 1
+            }
+        }]});
+        let (status, response) = post(app(vec!["teacher".to_string()]), body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["code"], "INVALID_JSON");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_user_without_teacher_permission() {
+        let (status, response) = post(app(vec![]), json!({"operations": []})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response["code"], "FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unknown_data_type() {
+        let body = json!({"operations": [{
+            "operation": "UPSERT", "data_type": "SLEEP", "record": {}
+        }]});
+        let (status, response) = post(app(vec!["teacher".to_string()]), body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["code"], "INVALID_JSON");
+    }
+
+    #[tokio::test]
+    async fn repeated_request_is_idempotent() {
+        let router = app(vec!["teacher".to_string()]);
+        let body = json!({"operations": [{
+            "operation": "UPSERT", "data_type": "STEPS",
+            "record": {
+                "health_connect_record_id": "steps-idempotent",
+                "last_modified_at": "2026-08-26T14:10:00Z",
+                "start_at": "2026-08-26T13:00:00Z", "end_at": "2026-08-26T14:00:00Z",
+                "data_origin": "test.origin", "recording_method": "UNKNOWN", "count": 1
+            }
+        }]});
+        let (_, first) = post(router.clone(), body.clone()).await;
+        let (_, second) = post(router, body).await;
+        assert_eq!(first["results"][0]["status"], "ACCEPTED");
+        assert_eq!(second["results"][0]["status"], "IGNORED");
+    }
+
+    #[tokio::test]
+    async fn version_conflict_rolls_back_the_complete_http_batch() {
+        let router = app(vec!["teacher".to_string()]);
+        let original = json!({"operations": [{
+            "operation": "UPSERT", "data_type": "STEPS", "record": {
+                "health_connect_record_id": "steps-conflict", "last_modified_at": "2026-08-26T14:10:00Z",
+                "start_at": "2026-08-26T13:00:00Z", "end_at": "2026-08-26T14:00:00Z",
+                "data_origin": "test.origin", "recording_method": "UNKNOWN", "count": 1
+            }
+        }]});
+        assert_eq!(post(router.clone(), original).await.0, StatusCode::OK);
+        let transient_record = json!({
+            "health_connect_record_id": "steps-transient", "last_modified_at": "2026-08-26T14:10:00Z",
+            "start_at": "2026-08-26T13:00:00Z", "end_at": "2026-08-26T14:00:00Z",
+            "data_origin": "test.origin", "recording_method": "UNKNOWN", "count": 2
+        });
+        let conflict = json!({"operations": [
+            {"operation": "UPSERT", "data_type": "STEPS", "record": transient_record.clone()},
+            {"operation": "UPSERT", "data_type": "STEPS", "record": {
+                "health_connect_record_id": "steps-conflict", "last_modified_at": "2026-08-26T14:10:00Z",
+                "start_at": "2026-08-26T13:00:00Z", "end_at": "2026-08-26T14:00:00Z",
+                "data_origin": "test.origin", "recording_method": "UNKNOWN", "count": 99
+            }}
+        ]});
+        assert_eq!(post(router.clone(), conflict).await.0, StatusCode::CONFLICT);
+        let (_, retry) = post(
+            router,
+            json!({"operations": [
+                {"operation": "UPSERT", "data_type": "STEPS", "record": transient_record}
+            ]}),
+        )
+        .await;
+        assert_eq!(retry["results"][0]["status"], "ACCEPTED");
+    }
+
+    #[tokio::test]
+    async fn activity_events_batch_keeps_the_existing_not_found_behavior() {
+        let response = app(vec!["teacher".to_string()])
+            .oneshot(
+                Request::post("/activity-events/batch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}

@@ -1,0 +1,354 @@
+REQUISITOS APP MÓVIL — INTEGRACIÓN HEALTH CONNECT
+===================================================
+
+Estado: contrato MVP para Wearable Data Service.
+Backend objetivo: POST /health-data/batch.
+Tipos iniciales: HEART_RATE y STEPS.
+
+
+1. OBJETIVO
+===========
+
+La aplicación Android leerá registros originales de Health Connect, los guardará
+en una cola local persistente y los enviará al Wearable Data Service. La app no
+agregará, corregirá ni correlacionará los registros antes del envío.
+
+El backend no se conecta directamente a Health Connect, Zepp ni al fabricante.
+
+
+2. PERMISOS Y DISPONIBILIDAD
+============================
+
+La aplicación declarará y solicitará exclusivamente permisos de lectura:
+
+    android.permission.health.READ_HEART_RATE
+    android.permission.health.READ_STEPS
+
+Si la sincronización debe ejecutarse mientras la app no está en primer plano,
+deberá declarar y solicitar cuando la plataforma lo soporte:
+
+    android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND
+
+Si la carga inicial necesita leer datos anteriores al límite histórico concedido
+por defecto por Health Connect, deberá declarar y solicitar:
+
+    android.permission.health.READ_HEALTH_DATA_HISTORY
+
+La app deberá:
+
+- comprobar la disponibilidad de Health Connect antes de mostrar o iniciar la
+  sincronización;
+- solicitar HEART_RATE y STEPS de forma explícita;
+- permitir que el usuario deniegue o revoque cada permiso;
+- detener la lectura del tipo cuyo permiso fue revocado;
+- proporcionar acceso a la justificación de privacidad exigida por Health
+  Connect;
+- no solicitar permisos WRITE para este MVP.
+
+
+3. AUTENTICACIÓN CON EL BACKEND
+================================
+
+Cada request usará el JWT emitido por el servicio de autenticación:
+
+    Authorization: Bearer <access_token>
+    Content-Type: application/json
+
+El JWT debe contener un claim sub UUID correspondiente al docente y el permiso
+teacher configurado por el backend.
+
+La app nunca enviará teacher_id en el body. El backend obtiene el propietario
+exclusivamente desde sub.
+
+Ante HTTP 401, la app intentará renovar la sesión según el flujo de autenticación
+existente antes de reintentar. Ante HTTP 403 no reintentará automáticamente.
+
+
+4. SINCRONIZACIÓN LOCAL
+========================
+
+4.1. Persistencia obligatoria
+
+La app mantendrá almacenamiento local persistente para:
+
+- operaciones UPSERT y DELETE pendientes;
+- tipo de dato de cada operación;
+- health_connect_record_id;
+- payload completo de cada UPSERT;
+- ChangesToken confirmado de HEART_RATE;
+- ChangesToken confirmado de STEPS;
+- token siguiente pendiente de confirmación, asociado a sus operaciones.
+
+No se usará una cola exclusivamente en memoria.
+
+4.2. Carga inicial
+
+Por cada tipo, la app deberá:
+
+1. Obtener y persistir un ChangesToken inicial antes de iniciar la lectura
+   histórica, para no perder cambios concurrentes.
+2. Leer HeartRateRecord o StepsRecord mediante readRecords y paginación.
+3. Conservar registros originales. Para STEPS no usar aggregate(), porque el
+   backend necesita cada intervalo fuente.
+4. Convertir cada registro en UPSERT y guardarlo primero en la cola local.
+5. Enviar la cola en batches.
+6. Procesar mediante Changes API los cambios ocurridos desde el token reservado.
+7. Considerar terminada la carga inicial solo cuando el backend haya confirmado
+   todas las operaciones.
+
+La ventana histórica inicial debe configurarse explícitamente en la app. No se
+asumirá que Health Connect permite leer cualquier antigüedad sin el permiso de
+historial correspondiente.
+
+4.3. Sincronizaciones incrementales
+
+- Usar WorkManager con frecuencia objetivo de 1 a 4 horas y restricción de red.
+- Mantener un ChangesToken independiente para HeartRateRecord y StepsRecord.
+- Invocar getChanges hasta que hasMore sea false.
+- Convertir UpsertionChange en UPSERT.
+- Convertir DeletionChange en DELETE.
+- Guardar cada operación en la cola antes de realizar el request HTTP.
+- No avanzar el token confirmado hasta que todas las operaciones obtenidas con
+  ese token hayan recibido HTTP 200 y resultados coherentes.
+- Si el token expira o resulta inválido, repetir una lectura histórica solapada y
+  confiar en la idempotencia del backend; luego reservar un token nuevo.
+- La ejecución no se considerará exacta: Android puede aplazar WorkManager por
+  batería, conectividad o Doze.
+
+DeletionChange contiene el id pero no el tipo. El token separado por tipo es la
+fuente usada para asignar HEART_RATE o STEPS a la eliminación.
+
+
+5. MAPPING DE HEALTH CONNECT
+============================
+
+5.1. Campos comunes de UPSERT
+
+    health_connect_record_id <- record.metadata.id
+    last_modified_at          <- record.metadata.lastModifiedTime
+    client_record_id          <- record.metadata.clientRecordId, opcional
+    client_record_version     <- record.metadata.clientRecordVersion, opcional
+    start_at                  <- record.startTime
+    end_at                    <- record.endTime
+    start_zone_offset_seconds <- record.startZoneOffset?.totalSeconds
+    end_zone_offset_seconds   <- record.endZoneOffset?.totalSeconds
+    data_origin               <- record.metadata.dataOrigin.packageName
+    recording_method          <- mapping de record.metadata.recordingMethod
+    device                    <- record.metadata.device, opcional
+    additional_metadata       <- objeto JSON opcional; usar {} si no hay datos
+
+Mapping de recording_method:
+
+    RECORDING_METHOD_UNKNOWN                -> UNKNOWN
+    RECORDING_METHOD_ACTIVELY_RECORDED      -> ACTIVELY_RECORDED
+    RECORDING_METHOD_AUTOMATICALLY_RECORDED -> AUTOMATICALLY_RECORDED
+    RECORDING_METHOD_MANUAL_ENTRY           -> MANUAL_ENTRY
+
+El objeto device, cuando exista, usará:
+
+    manufacturer <- device.manufacturer
+    model        <- device.model
+    type         <- representación estable del tipo entregado por Health Connect
+
+5.2. HEART_RATE
+
+Cada HeartRateRecord se enviará como un registro. No se creará un UPSERT por
+muestra.
+
+    samples[].occurred_at     <- sample.time
+    samples[].beats_per_minute <- sample.beatsPerMinute
+
+Se conservará el orden recibido y no se eliminarán muestras repetidas,
+desordenadas o fuera del intervalo.
+
+5.3. STEPS
+
+Cada StepsRecord se enviará como un intervalo independiente:
+
+    count <- record.count
+
+No calcular acumulados diarios ni combinar intervalos o data origins.
+
+5.4. DELETE
+
+    health_connect_record_id <- deletionChange.recordId
+    data_type                 <- tipo asociado al ChangesToken usado
+
+DELETE no incluye record.
+
+
+6. CONTRATO HTTP
+================
+
+Endpoint:
+
+    POST /health-data/batch
+
+El body contiene entre 1 y 1000 operaciones. Puede mezclar tipos y operaciones.
+El tamaño descomprimido máximo es 10 MiB y additional_metadata no puede superar
+64 KiB por registro. El MVP no soporta compresión GZIP.
+
+6.1. Ejemplo HEART_RATE
+
+    {
+      "operations": [
+        {
+          "operation": "UPSERT",
+          "data_type": "HEART_RATE",
+          "record": {
+            "health_connect_record_id": "hc-heart-rate-001",
+            "last_modified_at": "2026-08-26T14:10:00Z",
+            "client_record_id": null,
+            "client_record_version": null,
+            "start_at": "2026-08-26T14:00:00Z",
+            "end_at": "2026-08-26T14:05:00Z",
+            "start_zone_offset_seconds": -18000,
+            "end_zone_offset_seconds": -18000,
+            "data_origin": "com.huami.watch.hmwatchmanager",
+            "recording_method": "AUTOMATICALLY_RECORDED",
+            "device": {
+              "manufacturer": "Amazfit",
+              "model": "GTR",
+              "type": "WATCH"
+            },
+            "samples": [
+              {
+                "occurred_at": "2026-08-26T14:00:00Z",
+                "beats_per_minute": 78
+              }
+            ],
+            "additional_metadata": {}
+          }
+        }
+      ]
+    }
+
+6.2. Ejemplo STEPS
+
+    {
+      "operations": [
+        {
+          "operation": "UPSERT",
+          "data_type": "STEPS",
+          "record": {
+            "health_connect_record_id": "hc-steps-001",
+            "last_modified_at": "2026-08-26T14:10:00Z",
+            "start_at": "2026-08-26T13:00:00Z",
+            "end_at": "2026-08-26T14:00:00Z",
+            "data_origin": "com.huami.watch.hmwatchmanager",
+            "recording_method": "AUTOMATICALLY_RECORDED",
+            "count": 842,
+            "additional_metadata": {}
+          }
+        }
+      ]
+    }
+
+6.3. Ejemplo DELETE
+
+    {
+      "operations": [
+        {
+          "operation": "DELETE",
+          "data_type": "HEART_RATE",
+          "health_connect_record_id": "hc-heart-rate-001"
+        }
+      ]
+    }
+
+
+7. CONFIRMACIÓN E IDEMPOTENCIA
+================================
+
+HTTP 200 contiene exactamente un resultado por operación y en el mismo orden:
+
+    {
+      "results": [
+        {
+          "operation_index": 0,
+          "data_type": "HEART_RATE",
+          "health_connect_record_id": "hc-heart-rate-001",
+          "status": "ACCEPTED"
+        }
+      ]
+    }
+
+Estados válidos:
+
+    ACCEPTED
+    UPDATED
+    IGNORED
+    DELETED
+
+Antes de retirar operaciones de la cola, la app verificará:
+
+- status HTTP 200;
+- results.length igual a operations.length;
+- operation_index, data_type y health_connect_record_id correspondientes a cada
+  operación enviada;
+- status perteneciente al conjunto cerrado aprobado.
+
+ACCEPTED, UPDATED, IGNORED y DELETED confirman la operación. Una respuesta de
+error confirma cero operaciones porque el batch es fail-all.
+
+La app puede reenviar exactamente el mismo batch tras timeout o pérdida de
+conectividad. No debe crear identificadores sustitutos ni hashes: la identidad es
+metadata.id de Health Connect.
+
+
+8. MANEJO DE ERRORES
+====================
+
+Formato:
+
+    {
+      "code": "INVALID_OPERATION",
+      "error": "Descripción",
+      "operation_index": 3,
+      "data_type": "HEART_RATE",
+      "health_connect_record_id": "hc-heart-rate-001"
+    }
+
+La app decidirá mediante HTTP y code, nunca interpretando error.
+
+- 400 EMPTY_BATCH: corregir construcción; no reintentar igual.
+- 400 BATCH_LIMIT_EXCEEDED: dividir el batch y reintentar.
+- 400 INVALID_OPERATION: aislar la operación; no reintentar igual.
+- 401 UNAUTHORIZED: renovar sesión y reintentar una vez.
+- 403 FORBIDDEN: detener sincronización y mostrar estado de autorización.
+- 409 VERSION_CONFLICT: aislar la operación y registrar diagnóstico; no avanzar
+  el ChangesToken asociado.
+- 413 PAYLOAD_TOO_LARGE: reducir cantidad de operaciones; si un solo registro
+  excede el límite, marcarlo como error local no reintentable.
+- 415 UNSUPPORTED_MEDIA_TYPE: enviar application/json sin compresión.
+- 422 INVALID_JSON: corregir mapping o aislar operación; no reintentar igual.
+- 500 INTERNAL_ERROR: conservar cola y reintentar con backoff exponencial.
+- timeout o error de red: conservar cola y reintentar con backoff exponencial.
+
+
+9. CRITERIOS DE ACEPTACIÓN DEL MVP MÓVIL
+==========================================
+
+- El usuario puede conceder READ_HEART_RATE y READ_STEPS.
+- La app detecta Health Connect no disponible o permisos insuficientes.
+- La carga inicial conserva registros y muestras originales.
+- Existen tokens separados para HEART_RATE y STEPS.
+- UPSERT y DELETE sobreviven al cierre de la app antes del envío.
+- Un batch mixto se envía con JWT y sin teacher_id.
+- Un timeout produce reenvío idéntico.
+- El token solo avanza tras confirmar todos los resultados.
+- Un token expirado activa recuperación mediante lectura histórica solapada.
+- La app no usa POST /activity-events/batch para datos de Health Connect.
+
+
+10. REFERENCIAS OFICIALES
+=========================
+
+- Health Connect: sincronización y Changes API:
+  https://developer.android.com/health-and-fitness/health-connect/sync-data
+- Health Connect: lectura de datos crudos:
+  https://developer.android.com/health-and-fitness/health-connect/read-data
+- Health Connect: tipos y permisos:
+  https://developer.android.com/health-and-fitness/health-connect/data-types
+- Health Connect: configuración inicial:
+  https://developer.android.com/health-and-fitness/health-connect/get-started

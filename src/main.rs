@@ -1,7 +1,9 @@
 use std::{env, fs, sync::Arc};
 
 use wearable_data_service::{
-    infrastructure::auth::jwt::JwtRs256Validator,
+    infrastructure::{
+        auth::jwt::JwtRs256Validator, persistence::postgres::PostgresHealthDataRepository,
+    },
     interfaces::http::router::{create_router, AppState},
 };
 
@@ -15,9 +17,19 @@ async fn main() {
         .expect("No fue posible leer la clave pública JWT en keys/public.pem");
     let token_validator =
         JwtRs256Validator::new(&public_key).expect("La clave pública JWT configurada no es válida");
+    let database_url = required_env("DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .connect(&database_url)
+        .await
+        .expect("No fue posible conectar con PostgreSQL");
+    PostgresHealthDataRepository::apply_schema(&pool)
+        .await
+        .expect("No fue posible aplicar el esquema PostgreSQL");
 
     let state = AppState {
         token_validator: Arc::new(token_validator),
+        health_repository: Arc::new(PostgresHealthDataRepository::new(pool)),
         teacher_permission_id,
         admin_permission_id,
     };
