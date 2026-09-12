@@ -1,0 +1,243 @@
+REQUISITOS APP IOS — APPLE HEALTH / HEALTHKIT
+=============================================
+
+Estado: contrato aprobado para el MVP iOS.
+Backend: POST /health-data/apple-health/batch.
+Tipos iniciales: HEART_RATE y STEPS.
+
+
+1. OBJETIVO
+===========
+
+La app iPhone leerá muestras originales desde Apple Health mediante HealthKit,
+las guardará en una cola local persistente y las enviará al Wearable Data
+Service. El backend no se conectará directamente con Apple Health, Apple Watch,
+Zepp ni Amazfit.
+
+
+2. CONFIGURACIÓN Y AUTORIZACIÓN
+=================================
+
+- Habilitar la capability HealthKit.
+- Declarar NSHealthShareUsageDescription.
+- Verificar HKHealthStore.isHealthDataAvailable().
+- Solicitar lectura de HKQuantityTypeIdentifier.heartRate y .stepCount.
+- No solicitar escritura para este MVP.
+- Contemplar acceso histórico limitado por el usuario.
+- No interpretar una consulta vacía como prueba de permiso denegado.
+
+Para background delivery habilitar:
+
+    com.apple.developer.healthkit.background-delivery
+
+
+3. AUTENTICACIÓN
+=================
+
+Cada request usará:
+
+    Authorization: Bearer <access_token>
+    Content-Type: application/json
+
+El backend obtiene teacher_id exclusivamente del claim sub. La app no enviará
+teacher_id, source, recorded_at ni un last_modified_at inventado.
+
+
+4. SINCRONIZACIÓN
+==================
+
+- Mantener un HKQueryAnchor persistente por tipo.
+- Para la primera lectura usar HKAnchoredObjectQuery con anchor nil.
+- Para lecturas posteriores usar el último anchor confirmado.
+- Guardar addedSamples y deletedObjects en cola local antes del request HTTP.
+- Avanzar el anchor confirmado solo después de confirmar todas las operaciones.
+- Ante error HTTP o de red, conservar cola y anchor anterior.
+- Usar HKObserverQuery y enableBackgroundDelivery para avisos en segundo plano.
+- El observer debe disparar HKAnchoredObjectQuery; no contiene las muestras.
+- Llamar el completion handler después de almacenar localmente los cambios.
+- Probar background delivery en un iPhone físico.
+
+
+5. IDENTIDAD E IDEMPOTENCIA
+===========================
+
+    apple_health_sample_id <- sample.uuid.uuidString
+
+HKObject.uuid es obligatorio. HKMetadataKeyExternalUUID,
+HKMetadataKeySyncIdentifier y HKMetadataKeySyncVersion son opcionales.
+
+- UUID nuevo: ACCEPTED.
+- UUID repetido con contenido idéntico: IGNORED.
+- UUID repetido con contenido diferente: VERSION_CONFLICT.
+- DELETE nuevo: DELETED.
+- DELETE repetido: IGNORED.
+- UUID con tombstone: IGNORED.
+
+
+6. MAPPING
+==========
+
+    apple_health_sample_id       <- sample.uuid.uuidString
+    start_at                     <- sample.startDate en ISO 8601 UTC
+    end_at                       <- sample.endDate en ISO 8601 UTC
+    data_origin                  <- sample.sourceRevision.source.bundleIdentifier
+    source_revision.name         <- sample.sourceRevision.source.name
+    source_revision.version      <- sample.sourceRevision.version
+    source_revision.product_type <- sample.sourceRevision.productType
+    device.*                     <- sample.device, cuando exista
+    sync_identifier              <- HKMetadataKeySyncIdentifier, opcional
+    sync_version                 <- HKMetadataKeySyncVersion, opcional
+    time_zone                    <- HKMetadataKeyTimeZone, opcional
+    was_user_entered             <- HKMetadataKeyWasUserEntered, opcional
+
+additional_metadata usará una allowlist. NSDate se convertirá a ISO 8601. No se
+enviará metadata arbitraria no aprobada.
+
+
+7. VALORES Y UNIDADES
+====================
+
+La app enviará el valor numérico de HKQuantity sin redondearlo:
+
+    HEART_RATE -> doubleValue(count/min), unit = "count/min"
+    STEPS      -> doubleValue(count), unit = "count"
+
+El backend usará Decimal y PostgreSQL NUMERIC para ambos tipos. Android seguirá
+enviando enteros. Los valores anómalos se conservarán con quality_flags.
+
+
+8. CONTRATO HTTP
+================
+
+El body contiene entre 1 y 1000 operaciones, admite ambos tipos mezclados y
+tiene límite de 10 MiB. additional_metadata tiene límite de 64 KiB.
+
+8.1. HEART_RATE
+
+    {
+      "operations": [
+        {
+          "operation": "UPSERT",
+          "data_type": "HEART_RATE",
+          "record": {
+            "apple_health_sample_id": "8D0D9F1E-1111-2222-3333-444444444444",
+            "start_at": "2026-09-12T14:00:00Z",
+            "end_at": "2026-09-12T14:00:00Z",
+            "data_origin": "com.apple.health.XXXXXXXX",
+            "value": 78.25,
+            "unit": "count/min",
+            "sync_identifier": null,
+            "sync_version": null,
+            "was_user_entered": false,
+            "source_revision": {
+              "name": "Apple Watch",
+              "bundle_identifier": "com.apple.health.XXXXXXXX",
+              "version": null,
+              "product_type": "Watch",
+              "operating_system_version": null
+            },
+            "device": null,
+            "time_zone": "America/Bogota",
+            "additional_metadata": {}
+          }
+        }
+      ]
+    }
+
+8.2. STEPS
+
+    {
+      "operations": [
+        {
+          "operation": "UPSERT",
+          "data_type": "STEPS",
+          "record": {
+            "apple_health_sample_id": "45D8AB72-1111-2222-3333-444444444444",
+            "start_at": "2026-09-12T13:00:00Z",
+            "end_at": "2026-09-12T14:00:00Z",
+            "data_origin": "com.huami.midong",
+            "value": 842,
+            "unit": "count",
+            "sync_identifier": null,
+            "sync_version": null,
+            "source_revision": {},
+            "device": null,
+            "time_zone": null,
+            "additional_metadata": {}
+          }
+        }
+      ]
+    }
+
+8.3. DELETE
+
+    {
+      "operations": [
+        {
+          "operation": "DELETE",
+          "data_type": "HEART_RATE",
+          "apple_health_sample_id": "8D0D9F1E-1111-2222-3333-444444444444"
+        }
+      ]
+    }
+
+8.4. RESPUESTA
+
+    {
+      "results": [
+        {
+          "operation_index": 0,
+          "data_type": "HEART_RATE",
+          "apple_health_sample_id": "8D0D9F1E-1111-2222-3333-444444444444",
+          "status": "ACCEPTED"
+        }
+      ]
+    }
+
+Estados: ACCEPTED, IGNORED y DELETED. UPDATED solo se incorporará si existe una
+regla posterior aprobada para sync_identifier/sync_version.
+
+
+9. ERRORES
+==========
+
+El formato conserva code y error, con contexto opcional:
+
+    {
+      "code": "VERSION_CONFLICT",
+      "error": "La misma identidad contiene datos diferentes.",
+      "operation_index": 0,
+      "data_type": "HEART_RATE",
+      "apple_health_sample_id": "8D0D9F1E-1111-2222-3333-444444444444"
+    }
+
+Códigos: EMPTY_BATCH, BATCH_LIMIT_EXCEEDED, INVALID_OPERATION, UNAUTHORIZED,
+FORBIDDEN, VERSION_CONFLICT, PAYLOAD_TOO_LARGE, UNSUPPORTED_MEDIA_TYPE,
+INVALID_JSON e INTERNAL_ERROR.
+
+Una respuesta de error confirma cero operaciones. La app conserva la cola y no
+avanza el anchor asociado.
+
+
+10. CRITERIOS DE ACEPTACIÓN
+===========================
+
+- Apple Watch -> Apple Health -> app iPhone -> backend funciona.
+- Amazfit/Zepp -> Apple Health -> app iPhone -> backend funciona cuando HealthKit
+  expone esas muestras.
+- HEART_RATE y STEPS conservan UUID, intervalo, valor decimal y procedencia.
+- addedSamples y deletedObjects sobreviven al cierre de la app.
+- El anchor avanza solo tras confirmación completa.
+- El reenvío idéntico produce IGNORED.
+- El endpoint Android conserva su contrato actual.
+
+
+11. REFERENCIAS OFICIALES
+=========================
+
+- https://developer.apple.com/documentation/healthkit/hkanchoredobjectquery
+- https://developer.apple.com/documentation/healthkit/hkdeletedobject
+- https://developer.apple.com/documentation/healthkit/hkquantitysample
+- https://developer.apple.com/documentation/healthkit/authorizing-access-to-health-data
+- https://developer.apple.com/documentation/healthkit/executing-observer-queries
+- https://developer.apple.com/documentation/healthkit/metadata-keys

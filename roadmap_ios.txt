@@ -1,0 +1,712 @@
+ROADMAP — SOPORTE APPLE HEALTH / HEALTHKIT
+==========================================
+
+Estado: SPRINT IOS 0 COMPLETADO; implementación de código no iniciada.
+Fecha de elaboración: 2026-09-12.
+Servicio: Wearable Data Service.
+Contratos existentes: requirements_v3.txt y requirementsMovil.txt.
+
+
+1. OBJETIVO
+===========
+
+Extender el Wearable Data Service para recibir frecuencia cardíaca y pasos
+leídos por una aplicación iPhone desde Apple Health mediante HealthKit.
+
+El flujo objetivo será:
+
+    Apple Watch / Amazfit + Zepp
+        -> Apple Health / HealthKit
+        -> app iPhone
+        -> Wearable Data Service
+        -> PostgreSQL
+
+El backend no se conectará directamente con Apple Health, Apple Watch, Zepp ni
+otros fabricantes. La app iPhone será responsable de autorización, lectura,
+sincronización local y envío.
+
+
+2. ALCANCE DEL PRIMER MVP IOS
+============================
+
+- HEART_RATE mediante HKQuantityTypeIdentifier.heartRate.
+- STEPS mediante HKQuantityTypeIdentifier.stepCount.
+- Carga histórica inicial.
+- Sincronización incremental mediante HKAnchoredObjectQuery.
+- UPSERT y DELETE offline-first.
+- Idempotencia por docente, fuente, tipo e identidad HealthKit.
+- Conservación de procedencia, dispositivo y metadata seleccionada.
+- Autenticación con el mismo JWT usado por Android.
+- Persistencia en las tablas especializadas existentes, tras generalizar su
+  identidad de origen.
+
+Fuera del MVP:
+
+- escritura de datos en Apple Health;
+- comunicación directa entre Apple Watch y backend;
+- HRV, sueño, SpO2, energía y workouts;
+- agregación o deduplicación entre Apple Watch, Zepp y otras fuentes;
+- correlación con sesiones o segmentos docentes;
+- inferencia del fabricante a partir de nombres de aplicaciones.
+
+
+3. RESTRICCIONES DE COMPATIBILIDAD
+==================================
+
+- No cambiar el request ni response actual de POST /health-data/batch.
+- El cliente Android seguirá enviando health_connect_record_id y
+  last_modified_at exactamente como está documentado.
+- Los registros Android existentes deberán conservarse y continuar siendo
+  consultables.
+- No reutilizar health_connect_record_id para representar UUID de HealthKit.
+- Domain y Application continuarán sin depender de SQLx, HealthKit ni SDKs
+  móviles.
+- Infrastructure será la única capa que conocerá el esquema PostgreSQL.
+- Los cambios de base de datos deben realizarse mediante una migración
+  incremental; CREATE TABLE IF NOT EXISTS no modifica tablas ya desplegadas.
+- Los datos recibidos se conservarán sin agregación previa.
+- No se intentará identificar el wearable solo por sourceRevision.source.
+
+
+4. DIFERENCIAS ENTRE HEALTH CONNECT Y HEALTHKIT
+===============================================
+
+4.1. Identidad
+
+Health Connect:
+
+    metadata.id -> health_connect_record_id
+
+HealthKit:
+
+    HKObject.uuid -> apple_health_sample_id
+
+HKObject.uuid será la identidad obligatoria de cada muestra HealthKit. Los
+metadatos HKMetadataKeyExternalUUID y HKMetadataKeySyncIdentifier son opcionales
+y no reemplazarán uuid como identidad primaria de ingestión.
+
+4.2. Versiones
+
+Health Connect proporciona metadata.lastModifiedTime y el backend compara esa
+marca temporal para aceptar, actualizar o ignorar versiones.
+
+HealthKit no proporciona un lastModifiedTime obligatorio equivalente.
+HKQuantitySample es inmutable. HKMetadataKeySyncIdentifier y
+HKMetadataKeySyncVersion pueden existir si la aplicación que escribió el dato
+los configuró, pero no se puede asumir su presencia.
+
+Semántica propuesta para APPLE_HEALTH:
+
+- UUID no existente: ACCEPTED.
+- Mismo UUID y mismo contenido canónico: IGNORED.
+- Mismo UUID y contenido diferente: VERSION_CONFLICT.
+- UUID con tombstone: IGNORED.
+- Una sustitución realizada dentro de HealthKit deberá llegar como eliminación
+  del UUID anterior y alta del UUID nuevo.
+- sync_identifier y sync_version se conservarán como procedencia opcional, no
+  como requisito para aceptar el registro.
+
+4.3. Granularidad
+
+Health Connect HeartRateRecord contiene varias muestras. HealthKit representa
+frecuencia cardíaca mediante HKQuantitySample, que contiene una cantidad y un
+intervalo startDate/endDate.
+
+Representación propuesta:
+
+- un HKQuantitySample de frecuencia cardíaca genera un registro fuente;
+- su start_at y end_at provienen de startDate y endDate;
+- heart_rate_samples contiene una muestra con occurred_at igual a startDate y
+  el valor convertido a count/min;
+- raw_payload_json conserva startDate, endDate y valor originales;
+- no agrupar varios UUID HealthKit en un registro artificial.
+
+Para pasos:
+
+- un HKQuantitySample genera un registro fuente STEPS;
+- start_at/end_at provienen de startDate/endDate;
+- count se obtiene mediante doubleValue(for: .count());
+- no usar HKStatisticsQuery ni acumulados diarios para construir el payload;
+- no combinar intervalos provenientes de Apple Watch, Zepp, iPhone u otros
+  sourceRevision.
+
+4.4. Procedencia
+
+HealthKit distingue:
+
+- sourceRevision.source: aplicación o dispositivo que guardó la muestra;
+- sourceRevision.version;
+- sourceRevision.productType;
+- sourceRevision.operatingSystemVersion;
+- device: dispositivo que generó el dato, cuando existe.
+
+La procedencia no equivale necesariamente al wearable físico. Por ejemplo,
+Zepp puede ser sourceRevision.source mientras un dispositivo Amazfit aparece de
+forma parcial o no aparece en device.
+
+4.5. Eliminaciones
+
+HKAnchoredObjectQuery devuelve objetos agregados y HKDeletedObject. La
+eliminación contiene al menos el UUID del objeto eliminado. La app debe mantener
+un anchor independiente por tipo para conocer si el UUID corresponde a
+HEART_RATE o STEPS.
+
+
+5. DECISIONES BLOQUEANTES ANTES DE IMPLEMENTAR
+==============================================
+
+5.1. Precisión numérica
+
+Estado: APROBADO.
+
+El modelo actual usa i64 para beats_per_minute y count. HealthKit expone
+HKQuantity mediante Double.
+
+Opciones evaluadas:
+R/: se escoge la C
+C. Generalizar el dominio y PostgreSQL para preservar valores decimales.
+
+DECISIÓN APROBADA: usar la opción C para ambos tipos. Domain representará
+HEART_RATE y STEPS con Decimal y PostgreSQL usará NUMERIC. Android continuará
+enviando enteros, que se convertirán sin pérdida. iOS enviará el valor numérico
+obtenido de HKQuantity sin redondearlo.
+
+5.2. Contrato HTTP
+
+Estado: APROBADO.
+
+Agregar un endpoint aditivo:
+
+    POST /health-data/apple-health/batch
+
+Razones:
+
+- conserva completamente el contrato Android existente;
+- utiliza nombres propios de HealthKit sin presentar un UUID Apple como
+  health_connect_record_id;
+- permite versionado y validación diferentes por plataforma;
+- ambos endpoints pueden mapear al mismo caso de uso neutral en Application.
+
+No crear endpoints diferentes para Apple Watch, Amazfit o Zepp. El fabricante y
+la aplicación de origen son metadata del registro, no rutas HTTP.
+
+5.3. Identidad interna neutral
+
+Estado: APROBADO.
+
+Generalizar internamente:
+
+    source                 HEALTH_CONNECT | APPLE_HEALTH
+    source_record_id       TEXT NOT NULL
+    source_modified_at     TIMESTAMPTZ NULL
+    source_sync_identifier TEXT NULL
+    source_sync_version    BIGINT NULL
+
+Unicidad:
+
+    UNIQUE (teacher_id, source, data_type, source_record_id)
+
+Tombstone:
+
+    PRIMARY KEY (teacher_id, source, data_type, source_record_id)
+
+Mapping Android:
+
+    source_record_id   <- health_connect_record_id
+    source_modified_at <- last_modified_at
+
+Mapping iOS:
+
+    source_record_id       <- apple_health_sample_id
+    source_modified_at     <- NULL
+    source_sync_identifier <- metadata sync identifier, opcional
+    source_sync_version    <- metadata sync version, opcional
+
+5.4. Endpoint de consulta
+
+Estado: APROBADO.
+
+Cuando se implemente GET /health-data, agregar source como filtro opcional:
+
+    source=HEALTH_CONNECT
+    source=APPLE_HEALTH
+
+Sin source, la consulta podrá devolver ambos orígenes para el mismo docente y
+tipo. No deduplicar automáticamente datos que Apple Health haya recibido desde
+Zepp y que Health Connect también haya recibido desde Zepp.
+
+
+6. CONTRATO IOS PROPUESTO
+=========================
+
+6.1. Campos comunes
+
+UPSERT requerirá:
+
+- apple_health_sample_id;
+- start_at;
+- end_at;
+- data_origin;
+- contenido HEART_RATE o STEPS.
+
+Campos opcionales:
+
+- sync_identifier;
+- sync_version;
+- source_revision;
+- device;
+- time_zone;
+- was_user_entered;
+- additional_metadata.
+
+El cliente no enviará:
+
+- teacher_id;
+- source;
+- unit;
+- recorded_at;
+- last_modified_at inventado.
+
+6.2. HEART_RATE
+
+Ejemplo conceptual sujeto a la decisión de precisión numérica:
+
+    {
+      "operations": [
+        {
+          "operation": "UPSERT",
+          "data_type": "HEART_RATE",
+          "record": {
+            "apple_health_sample_id": "8D0D9F1E-...",
+            "start_at": "2026-09-12T14:00:00Z",
+            "end_at": "2026-09-12T14:00:00Z",
+            "data_origin": "com.apple.health...",
+            "value": 78.0,
+            "unit": "count/min",
+            "sync_identifier": null,
+            "sync_version": null,
+            "was_user_entered": false,
+            "source_revision": {
+              "name": "Apple Watch",
+              "bundle_identifier": "com.apple.health...",
+              "version": "...",
+              "product_type": "Watch...",
+              "operating_system_version": "..."
+            },
+            "device": {
+              "name": "...",
+              "manufacturer": "Apple Inc.",
+              "model": "Watch",
+              "hardware_version": "...",
+              "firmware_version": "...",
+              "software_version": "...",
+              "local_identifier": "...",
+              "udi_device_identifier": null
+            },
+            "time_zone": "America/Bogota",
+            "additional_metadata": {}
+          }
+        }
+      ]
+    }
+
+El backend validará unit = count/min y derivará la unidad interna. No aceptará
+una unidad arbitraria.
+
+6.3. STEPS
+
+    {
+      "operations": [
+        {
+          "operation": "UPSERT",
+          "data_type": "STEPS",
+          "record": {
+            "apple_health_sample_id": "45D8AB72-...",
+            "start_at": "2026-09-12T13:00:00Z",
+            "end_at": "2026-09-12T14:00:00Z",
+            "data_origin": "com.huami.midong",
+            "value": 842,
+            "unit": "count",
+            "sync_identifier": null,
+            "sync_version": null,
+            "source_revision": {},
+            "device": null,
+            "time_zone": null,
+            "additional_metadata": {}
+          }
+        }
+      ]
+    }
+
+6.4. DELETE
+
+    {
+      "operations": [
+        {
+          "operation": "DELETE",
+          "data_type": "HEART_RATE",
+          "apple_health_sample_id": "8D0D9F1E-..."
+        }
+      ]
+    }
+
+6.5. Respuesta
+
+La semántica será igual a Android, pero con apple_health_sample_id:
+
+    {
+      "results": [
+        {
+          "operation_index": 0,
+          "data_type": "HEART_RATE",
+          "apple_health_sample_id": "8D0D9F1E-...",
+          "status": "ACCEPTED"
+        }
+      ]
+    }
+
+Estados:
+
+    ACCEPTED
+    IGNORED
+    DELETED
+
+UPDATED solo se usará si se aprueba una regla determinista basada en
+sync_identifier/sync_version. No se inventará last_modified_at para producir
+UPDATED.
+
+6.6. Errores y límites
+
+Reutilizar:
+
+- batch entre 1 y 1000 operaciones;
+- body máximo de 10 MiB;
+- additional_metadata máximo de 64 KiB;
+- fail-all en una transacción;
+- 400 EMPTY_BATCH, BATCH_LIMIT_EXCEEDED e INVALID_OPERATION;
+- 401 UNAUTHORIZED;
+- 403 FORBIDDEN;
+- 409 VERSION_CONFLICT;
+- 413 PAYLOAD_TOO_LARGE;
+- 415 UNSUPPORTED_MEDIA_TYPE;
+- 422 INVALID_JSON;
+- 500 INTERNAL_ERROR.
+
+El error usará apple_health_sample_id en lugar de
+health_connect_record_id.
+
+
+7. REQUISITOS DE LA APP IPHONE
+==============================
+
+7.1. Configuración HealthKit
+
+- Habilitar la capability HealthKit.
+- Declarar NSHealthShareUsageDescription con justificación específica.
+- No solicitar permisos de escritura para este MVP.
+- Verificar HKHealthStore.isHealthDataAvailable().
+- Solicitar lectura de heartRate y stepCount.
+- Considerar la semántica de privacidad de Apple: la app no puede distinguir de
+  forma general entre permiso de lectura denegado y ausencia de datos.
+- Contemplar que el usuario puede conceder una ventana histórica limitada.
+
+7.2. Sincronización
+
+- Mantener un HKQueryAnchor persistente e independiente por tipo.
+- Primera lectura: ejecutar HKAnchoredObjectQuery con anchor nil.
+- Lecturas posteriores: usar el último anchor confirmado.
+- Paginar mediante limit hasta consumir los resultados disponibles.
+- Guardar addedSamples y deletedObjects en una cola local antes del HTTP.
+- Serializar HKQueryAnchor de forma segura para persistencia local.
+- Avanzar el anchor confirmado solo después de confirmar todas las operaciones
+  asociadas en el backend.
+- Ante error HTTP o de red, conservar cola y anchor anterior.
+- No asumir que los objetos eliminados permanecen indefinidamente disponibles
+  en HealthKit.
+
+7.3. Background delivery
+
+Para sincronización en segundo plano:
+
+- habilitar el entitlement com.apple.developer.healthkit.background-delivery;
+- registrar HKObserverQuery para heartRate y stepCount al iniciar la app;
+- llamar enableBackgroundDelivery para cada tipo;
+- ante notificación, ejecutar HKAnchoredObjectQuery para obtener objetos reales;
+- llamar el completion handler de HKObserverQuery después de almacenar
+  localmente los cambios;
+- probar en un iPhone físico; background delivery no se valida completamente en
+  Simulator;
+- no asumir una frecuencia exacta de ejecución.
+
+7.4. Mapping
+
+    apple_health_sample_id       <- sample.uuid.uuidString
+    start_at                     <- sample.startDate en ISO 8601 UTC
+    end_at                       <- sample.endDate en ISO 8601 UTC
+    data_origin                  <- sample.sourceRevision.source.bundleIdentifier
+    source_revision.name         <- sample.sourceRevision.source.name
+    source_revision.version      <- sample.sourceRevision.version
+    source_revision.product_type <- sample.sourceRevision.productType
+    device.*                     <- sample.device, cuando exista
+    sync_identifier              <- HKMetadataKeySyncIdentifier, opcional
+    sync_version                 <- HKMetadataKeySyncVersion, opcional
+    time_zone                    <- HKMetadataKeyTimeZone, opcional
+    was_user_entered             <- HKMetadataKeyWasUserEntered, opcional
+
+Unidades:
+
+    HEART_RATE -> HKUnit.count().unitDivided(by: .minute()) / count/min
+    STEPS      -> HKUnit.count() / count
+
+No enviar todo metadata sin revisión. Crear una allowlist de claves y convertir
+NSDate a ISO 8601. No incluir datos que no formen parte del contrato aprobado.
+
+
+8. CAMBIOS PROPUESTOS POR CAPA
+==============================
+
+8.1. Domain
+
+Rutas previstas:
+
+    src/domain/health/mod.rs
+
+- Agregar APPLE_HEALTH a HealthDataSource.
+- Sustituir identidad específica interna por SourceRecordIdentity.
+- Permitir estrategia de versión distinta por fuente.
+- Incorporar procedencia HealthKit opcional.
+- Resolver representación decimal antes de modificar tipos de valores.
+- Mantener los quality_flags actuales y agregar solo flags aprobados para unidad
+  o metadata HealthKit no representable.
+
+8.2. Application
+
+Rutas previstas:
+
+    src/application/health/mod.rs
+
+- Generalizar HealthRecordIdentity para incluir source.
+- Mantener una sola semántica transaccional de batch.
+- Separar política de versión HEALTH_CONNECT y APPLE_HEALTH.
+- Extender tombstones con source.
+- Mantener respuestas ordenadas uno a uno.
+- Extender repositorio in-memory y pruebas sin SQLx.
+
+8.3. Infrastructure / PostgreSQL
+
+Rutas previstas:
+
+    docs/database/schema.sql
+    src/infrastructure/persistence/postgres/mod.rs
+    migrations/<version>_apple_health_source.sql
+
+- Crear una migración incremental y ejecutable.
+- Agregar identidad neutral y backfill para filas HEALTH_CONNECT.
+- Cambiar CHECK source para incluir APPLE_HEALTH.
+- Cambiar unicidad de registros y tombstones para incluir source.
+- Hacer nullable la versión temporal de origen para HealthKit.
+- Preservar UUID internos y relaciones con heart_rate_samples/step_records.
+- No perder registros ni tombstones Android durante la migración.
+- Actualizar el DDL consolidado después de validar la migración.
+
+La ruta exacta y convención de migrations debe verificarse antes de crearla; el
+repositorio actualmente aplica el DDL consolidado al arranque y no cuenta con
+una migración incremental documentada.
+
+8.4. HTTP
+
+Rutas previstas:
+
+    src/interfaces/http/apple_health.rs
+    src/interfaces/http/mod.rs
+    src/interfaces/http/router.rs
+
+- Agregar POST /health-data/apple-health/batch.
+- Definir DTOs iOS con deny_unknown_fields donde sea compatible.
+- Derivar teacher_id exclusivamente del JWT sub.
+- Validar UUID, timestamps, unidad, estructura y límites.
+- Reutilizar formato de errores sin exponer SQL.
+- No modificar el DTO ni handler Android existente.
+
+8.5. Documentación
+
+Rutas previstas:
+
+    requirementsIos.txt
+    requirements_v3.txt
+    roadmap_ios.txt
+
+- Crear requirementsIos.txt después de cerrar las decisiones bloqueantes.
+- Documentar capability, permisos, queries, anchors, cola y mapping Swift.
+- Actualizar requirements_v3.txt solo con el contrato backend aprobado.
+
+
+9. PLAN DE IMPLEMENTACIÓN
+==========================
+
+SPRINT IOS 0 — Cierre del contrato
+
+Estado: COMPLETADO.
+
+- [x] Aprobar precisión numérica para HEART_RATE y STEPS.
+- [x] Aprobar POST /health-data/apple-health/batch.
+- [x] Aprobar identidad interna source_record_id.
+- [x] Aprobar idempotencia sin lastModifiedTime para HealthKit.
+- [x] Aprobar campos allowlist de metadata, device y sourceRevision.
+- [x] Crear ejemplos definitivos de request, response y errores.
+- [x] Crear requirementsIos.txt.
+
+Criterio de cierre:
+
+- [x] No quedan decisiones que cambien DTOs, Domain o DDL.
+
+SPRINT IOS 1 — Domain y Application
+
+- [ ] Agregar APPLE_HEALTH sin romper HEALTH_CONNECT.
+- [ ] Generalizar identidad y tombstones por source.
+- [ ] Implementar política de idempotencia HealthKit.
+- [ ] Implementar representación numérica aprobada.
+- [ ] Extender repositorio in-memory.
+- [ ] Probar colisiones del mismo UUID entre docentes, tipos y fuentes.
+- [ ] Probar mismo UUID/mismo contenido y mismo UUID/contenido diferente.
+- [ ] Probar DELETE repetido y UPSERT bloqueado por tombstone.
+- [ ] Verificar ausencia de SQLx en Domain y Application.
+
+SPRINT IOS 2 — Migración PostgreSQL
+
+- [ ] Crear migración incremental con backfill HEALTH_CONNECT.
+- [ ] Cambiar constraints de source, identidad y tombstone.
+- [ ] Adaptar repositorio PostgreSQL a ambas fuentes.
+- [ ] Validar datos Android previos a la migración.
+- [ ] Validar rollback de migración en base de prueba.
+- [ ] Probar HEART_RATE y STEPS APPLE_HEALTH.
+- [ ] Probar coexistencia de UUID iguales entre fuentes.
+- [ ] Actualizar docs/database/schema.sql.
+
+SPRINT IOS 3 — Endpoint iOS
+
+- [ ] Implementar DTO y mapping HEART_RATE.
+- [ ] Implementar DTO y mapping STEPS.
+- [ ] Implementar DELETE.
+- [ ] Registrar POST /health-data/apple-health/batch.
+- [ ] Aplicar JWT, permiso teacher y teacher_id desde sub.
+- [ ] Aplicar límites y errores estructurados.
+- [ ] Probar batch mixto, idempotencia, conflicto y rollback.
+- [ ] Probar que POST /health-data/batch Android no cambia.
+- [ ] Realizar prueba manual con JWT y PostgreSQL.
+
+SPRINT IOS 4 — App iPhone y prueba real
+
+- [ ] Habilitar HealthKit y NSHealthShareUsageDescription.
+- [ ] Solicitar lectura de heartRate y stepCount.
+- [ ] Implementar HKAnchoredObjectQuery por tipo.
+- [ ] Implementar cola local persistente y anchors confirmados.
+- [ ] Implementar mapping de HKQuantitySample.
+- [ ] Implementar manejo de HKDeletedObject.
+- [ ] Implementar background delivery, si se incluye en el MVP.
+- [ ] Probar Apple Watch -> Apple Health -> iPhone -> backend.
+- [ ] Probar Amazfit/Zepp -> Apple Health -> iPhone -> backend.
+- [ ] Verificar data_origin, sourceRevision y device reales de ambos flujos.
+- [ ] Medir payloads y confirmar límites.
+
+SPRINT IOS 5 — Consulta y cierre
+
+- [ ] Agregar filtro source a GET /health-data cuando exista el endpoint.
+- [ ] Verificar aislamiento por teacher_id.
+- [ ] Verificar que no exista deduplicación implícita entre ecosistemas.
+- [ ] Revisar exposición de metadata y device.
+- [ ] Ejecutar cargo fmt -- --check.
+- [ ] Ejecutar cargo check --tests.
+- [ ] Ejecutar cargo test -- --test-threads=1.
+- [ ] Ejecutar pruebas PostgreSQL secuenciales.
+- [ ] Ejecutar git diff --check.
+- [ ] Actualizar requirements_v3.txt y requirementsIos.txt.
+
+
+10. MATRIZ MÍNIMA DE PRUEBAS
+=============================
+
+- HEART_RATE desde Apple Watch.
+- HEART_RATE desde Amazfit/Zepp cuando Apple Health lo exponga.
+- STEPS desde Apple Watch/iPhone.
+- STEPS desde Amazfit/Zepp cuando Apple Health lo exponga.
+- Registro sin device.
+- Registro sin sync_identifier/sync_version.
+- Registro con metadata de zona horaria.
+- Valor decimal de frecuencia cardíaca.
+- UUID repetido con contenido idéntico.
+- UUID repetido con contenido diferente.
+- UUID igual en HEALTH_CONNECT y APPLE_HEALTH.
+- DELETE antes de UPSERT.
+- DELETE después de UPSERT.
+- DELETE repetido.
+- Batch mixto HEART_RATE/STEPS.
+- Batch con operación inválida y rollback total.
+- JWT ausente, expirado y sin permiso.
+- Reintento después de timeout.
+- Anchor no confirmado tras error HTTP.
+- Compatibilidad completa del endpoint Android.
+
+
+11. RIESGOS Y CONTROLES
+=======================
+
+Riesgo: duplicación del mismo fenómeno entre Health Connect y Apple Health.
+Control: conservar source y data_origin; no deduplicar sin una regla de análisis
+aprobada.
+
+Riesgo: atribuir erróneamente una muestra a Apple Watch o Amazfit.
+Control: conservar sourceRevision y device tal como HealthKit los entrega y
+tratar ambos como metadata, no como prueba concluyente del fabricante.
+
+Riesgo: perder eliminaciones antes de consultarlas.
+Control: anchors persistentes, HKObserverQuery y background delivery; enviar
+DELETE mediante cola local.
+
+Riesgo: perder precisión al convertir HKQuantity Double a i64.
+Control: cerrar la decisión numérica con fixtures reales antes de implementar.
+
+Riesgo: asumir permiso de lectura por recibir cero resultados.
+Control: diseñar UX compatible con el modelo de privacidad HealthKit; cero
+resultados no demuestra que el usuario no tenga datos.
+
+Riesgo: modificar tablas existentes solo con CREATE TABLE IF NOT EXISTS.
+Control: introducir migración incremental verificable antes de desplegar el
+backend con APPLE_HEALTH.
+
+
+12. DEFINICIÓN DE TERMINADO
+============================
+
+- El endpoint Android conserva exactamente su contrato y pruebas.
+- El endpoint iOS acepta HEART_RATE, STEPS y DELETE autenticados.
+- La identidad incluye teacher_id, source, data_type y source_record_id.
+- No se inventa lastModifiedTime para HealthKit.
+- Los valores HealthKit conservan la precisión aprobada.
+- Los anchors solo avanzan después de confirmación completa del backend.
+- Apple Watch y Amazfit/Zepp se prueban con datos reales en iPhone físico.
+- Los registros conservan sourceRevision y device cuando HealthKit los entrega.
+- La migración preserva registros y tombstones Android existentes.
+- La suite Rust, PostgreSQL y HTTP pasa secuencialmente.
+- requirementsIos.txt documenta el contrato final de la app iPhone.
+
+
+13. REFERENCIAS OFICIALES
+=========================
+
+- HKAnchoredObjectQuery:
+  https://developer.apple.com/documentation/healthkit/hkanchoredobjectquery
+- HKDeletedObject:
+  https://developer.apple.com/documentation/healthkit/hkdeletedobject
+- HKQuantityTypeIdentifier:
+  https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier
+- HKQuantitySample:
+  https://developer.apple.com/documentation/healthkit/hkquantitysample
+- Autorización HealthKit:
+  https://developer.apple.com/documentation/healthkit/authorizing-access-to-health-data
+- Observer queries y background delivery:
+  https://developer.apple.com/documentation/healthkit/executing-observer-queries
+- Metadata keys:
+  https://developer.apple.com/documentation/healthkit/metadata-keys
+- HKSourceRevision:
+  https://developer.apple.com/documentation/healthkit/hksourcerevision
