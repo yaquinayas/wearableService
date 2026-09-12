@@ -233,7 +233,12 @@ fn calculate_quality_flags(
 ) -> Vec<QualityFlag> {
     let mut flags = BTreeSet::new();
     let future_limit = server_now + Duration::minutes(FUTURE_TOLERANCE_MINUTES);
-    if record.start_at >= record.end_at {
+    let apple_heart_rate_instant = record.source == HealthDataSource::AppleHealth
+        && matches!(record.data, HealthRecordData::HeartRate(_))
+        && record.start_at == record.end_at;
+    if record.start_at > record.end_at
+        || (record.start_at == record.end_at && !apple_heart_rate_instant)
+    {
         flags.insert(QualityFlag::InvalidSourceInterval);
     }
     if [

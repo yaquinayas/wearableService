@@ -651,5 +651,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(persisted, apple_value);
+
+        let steps_id = format!("apple-steps-{}", Uuid::new_v4());
+        let steps_value = rust_decimal::Decimal::new(8425, 1);
+        let steps = apple_record(
+            teacher_id,
+            &steps_id,
+            HealthRecordData::Steps(StepsRecord { count: steps_value }),
+        );
+        repository
+            .process_batch(vec![BatchOperation::Upsert(steps.clone())])
+            .await
+            .unwrap();
+        let persisted_steps: rust_decimal::Decimal =
+            sqlx::query_scalar("SELECT count FROM step_records WHERE health_data_record_id = $1")
+                .bind(steps.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(persisted_steps, steps_value);
     }
 }

@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::{
     application::{auth::TokenValidator, health::HealthDataRepository},
-    interfaces::http::health::post_batch,
+    interfaces::http::{apple_health::post_apple_health_batch, health::post_batch},
 };
 
 #[derive(Clone)]
@@ -40,6 +40,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/health-data/batch",
             post(post_batch).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
+            "/health-data/apple-health/batch",
+            post(post_apple_health_batch).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .fallback(not_found)
         .with_state(state)

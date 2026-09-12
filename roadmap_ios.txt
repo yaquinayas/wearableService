@@ -1,7 +1,7 @@
 ROADMAP — SOPORTE APPLE HEALTH / HEALTHKIT
 ==========================================
 
-Estado: SPRINT IOS 0 COMPLETADO; implementación de código no iniciada.
+Estado: BACKEND MVP IOS IMPLEMENTADO HASTA SPRINT IOS 3.
 Fecha de elaboración: 2026-09-12.
 Servicio: Wearable Data Service.
 Contratos existentes: requirements_v3.txt y requirementsMovil.txt.
@@ -587,15 +587,17 @@ SPRINT IOS 2 — Migración PostgreSQL
 
 SPRINT IOS 3 — Endpoint iOS
 
-- [ ] Implementar DTO y mapping HEART_RATE.
-- [ ] Implementar DTO y mapping STEPS.
-- [ ] Implementar DELETE.
-- [ ] Registrar POST /health-data/apple-health/batch.
-- [ ] Aplicar JWT, permiso teacher y teacher_id desde sub.
-- [ ] Aplicar límites y errores estructurados.
-- [ ] Probar batch mixto, idempotencia, conflicto y rollback.
-- [ ] Probar que POST /health-data/batch Android no cambia.
-- [ ] Realizar prueba manual con JWT y PostgreSQL.
+Estado: COMPLETADO.
+
+- [x] Implementar DTO y mapping HEART_RATE.
+- [x] Implementar DTO y mapping STEPS.
+- [x] Implementar DELETE.
+- [x] Registrar POST /health-data/apple-health/batch.
+- [x] Aplicar JWT, permiso teacher y teacher_id desde sub.
+- [x] Aplicar límites y errores estructurados.
+- [x] Probar batch mixto, idempotencia, conflicto y rollback.
+- [x] Probar que POST /health-data/batch Android no cambia.
+- [x] Realizar prueba manual con JWT y PostgreSQL.
 
 SPRINT IOS 4 — App iPhone y prueba real
 
