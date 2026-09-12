@@ -367,16 +367,18 @@ health_data_records 1 ── 1 step_records
 ```text
 id UUID
 teacher_id UUID
+source
 data_type
-health_connect_record_id TEXT
-health_connect_last_modified_at TIMESTAMPTZ
+source_record_id TEXT
+source_modified_at TIMESTAMPTZ NULL
+source_sync_identifier TEXT NULL
+source_sync_version BIGINT NULL
 client_record_id TEXT NULL
 client_record_version BIGINT NULL
 start_at TIMESTAMPTZ
 end_at TIMESTAMPTZ
 start_zone_offset_seconds INTEGER NULL
 end_zone_offset_seconds INTEGER NULL
-source
 data_origin
 recording_method
 device JSONB NULL
@@ -389,11 +391,10 @@ updated_at TIMESTAMPTZ
 ```
 
 `heart_rate_samples` conservará cada muestra original mediante
-`health_data_record_id`, `occurred_at` y `beats_per_minute` representable por
-`i64`.
+`health_data_record_id`, `occurred_at` y `beats_per_minute` NUMERIC. Android
+continúa enviando enteros; Apple Health puede enviar decimales.
 
-`step_records` conservará `health_data_record_id` y `count` representable por
-`i64`.
+`step_records` conservará `health_data_record_id` y `count` NUMERIC.
 
 El registro común y sus datos especializados se persistirán dentro de la misma
 transacción. No se utilizará una columna genérica `value` para mezclar métricas.
@@ -404,8 +405,9 @@ Las eliminaciones usarán una tabla separada con identidad técnica mínima:
 health_data_deletions
 
 teacher_id
+source
 data_type
-health_connect_record_id
+source_record_id
 deleted_at
 created_at
 ```
@@ -422,6 +424,7 @@ Como mínimo deberán evaluarse índices sobre:
 
 ```text
 teacher_id
+source
 data_type
 start_at
 recorded_at
@@ -430,8 +433,8 @@ recorded_at
 y especialmente índices compuestos orientados a consultas temporales:
 
 ```text
-(teacher_id, data_type, start_at)
-(teacher_id, data_type, recorded_at)
+(teacher_id, source, data_type, start_at, source_record_id)
+(teacher_id, source, data_type, recorded_at, source_record_id)
 ```
 
 ---
@@ -908,3 +911,53 @@ datos especializados y tombstones.
 Antes de producción deberá documentarse quién autoriza y ejecuta esa eliminación,
 además de la política institucional de retención, tratamiento de datos y
 consentimiento. Esta decisión técnica no reemplaza obligaciones éticas o legales.
+
+---
+
+## 17. Soporte Apple Health
+
+El servicio soporta una segunda fuente de ingestión:
+
+```text
+POST /health-data/apple-health/batch
+```
+
+Este endpoint es aditivo y no cambia `POST /health-data/batch`. Su contrato
+completo está documentado en `requirementsIos.txt`.
+
+### 17.1 Identidad
+
+La app iPhone envía `HKObject.uuid` como `apple_health_sample_id`. Internamente
+se almacena como:
+
+```text
+source = APPLE_HEALTH
+source_record_id = apple_health_sample_id
+```
+
+La unicidad y los tombstones usan:
+
+```text
+(teacher_id, source, data_type, source_record_id)
+```
+
+HealthKit no proporciona un `lastModifiedTime` obligatorio. Para APPLE_HEALTH,
+un UUID nuevo se acepta, un UUID con contenido idéntico se ignora y un UUID con
+contenido diferente produce `VERSION_CONFLICT`.
+
+### 17.2 Valores
+
+HEART_RATE y STEPS usan Decimal en Domain y NUMERIC en PostgreSQL. El endpoint
+iOS acepta el valor numérico de `HKQuantity` sin redondearlo y exige unidades
+cerradas:
+
+```text
+HEART_RATE -> count/min
+STEPS      -> count
+```
+
+### 17.3 Sincronización
+
+La app iPhone usa `HKAnchoredObjectQuery` con un anchor independiente por tipo.
+Las altas se envían como UPSERT y `HKDeletedObject` como DELETE. El anchor solo
+avanza después de confirmar todas las operaciones asociadas en el backend.

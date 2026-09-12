@@ -616,15 +616,15 @@ SPRINT IOS 4 — App iPhone y prueba real
 SPRINT IOS 5 — Consulta y cierre
 
 - [ ] Agregar filtro source a GET /health-data cuando exista el endpoint.
-- [ ] Verificar aislamiento por teacher_id.
-- [ ] Verificar que no exista deduplicación implícita entre ecosistemas.
-- [ ] Revisar exposición de metadata y device.
-- [ ] Ejecutar cargo fmt -- --check.
-- [ ] Ejecutar cargo check --tests.
-- [ ] Ejecutar cargo test -- --test-threads=1.
-- [ ] Ejecutar pruebas PostgreSQL secuenciales.
-- [ ] Ejecutar git diff --check.
-- [ ] Actualizar requirements_v3.txt y requirementsIos.txt.
+- [x] Verificar aislamiento por teacher_id.
+- [x] Verificar que no exista deduplicación implícita entre ecosistemas.
+- [x] Revisar exposición de metadata y device.
+- [x] Ejecutar cargo fmt -- --check.
+- [x] Ejecutar cargo check --tests.
+- [x] Ejecutar cargo test -- --test-threads=1.
+- [x] Ejecutar pruebas PostgreSQL secuenciales.
+- [x] Ejecutar git diff --check.
+- [x] Actualizar requirements_v3.txt y requirementsIos.txt.
 
 
 10. MATRIZ MÍNIMA DE PRUEBAS
