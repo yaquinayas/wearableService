@@ -562,15 +562,17 @@ Criterio de cierre:
 
 SPRINT IOS 1 — Domain y Application
 
-- [ ] Agregar APPLE_HEALTH sin romper HEALTH_CONNECT.
-- [ ] Generalizar identidad y tombstones por source.
-- [ ] Implementar política de idempotencia HealthKit.
-- [ ] Implementar representación numérica aprobada.
-- [ ] Extender repositorio in-memory.
-- [ ] Probar colisiones del mismo UUID entre docentes, tipos y fuentes.
-- [ ] Probar mismo UUID/mismo contenido y mismo UUID/contenido diferente.
-- [ ] Probar DELETE repetido y UPSERT bloqueado por tombstone.
-- [ ] Verificar ausencia de SQLx en Domain y Application.
+Estado: COMPLETADO.
+
+- [x] Agregar APPLE_HEALTH sin romper HEALTH_CONNECT.
+- [x] Generalizar identidad y tombstones por source.
+- [x] Implementar política de idempotencia HealthKit.
+- [x] Implementar representación numérica aprobada.
+- [x] Extender repositorio in-memory.
+- [x] Probar colisiones del mismo UUID entre docentes, tipos y fuentes.
+- [x] Probar mismo UUID/mismo contenido y mismo UUID/contenido diferente.
+- [x] Probar DELETE repetido y UPSERT bloqueado por tombstone.
+- [x] Verificar ausencia de SQLx en Domain y Application.
 
 SPRINT IOS 2 — Migración PostgreSQL
 

@@ -7,7 +7,9 @@ use crate::{
         BatchOperation, BatchOperationResult, BatchOperationStatus, DeleteHealthData,
         HealthDataRepository, ProcessBatchError,
     },
-    domain::health::{HealthDataRecord, HealthDataType, HealthRecordData, RecordingMethod},
+    domain::health::{
+        HealthDataRecord, HealthDataSource, HealthDataType, HealthRecordData, RecordingMethod,
+    },
 };
 
 pub struct PostgresHealthDataRepository {
@@ -38,7 +40,7 @@ impl HealthDataRepository for PostgresHealthDataRepository {
 
         for (operation_index, operation) in operations.into_iter().enumerate() {
             let data_type = operation.data_type();
-            let health_connect_record_id = operation.health_connect_record_id().to_string();
+            let source_record_id = operation.source_record_id().to_string();
             let status = match operation {
                 BatchOperation::Upsert(record) => {
                     process_upsert(&mut transaction, record, operation_index).await?
@@ -50,7 +52,7 @@ impl HealthDataRepository for PostgresHealthDataRepository {
             results.push(BatchOperationResult {
                 operation_index,
                 data_type,
-                health_connect_record_id,
+                source_record_id,
                 status,
             });
         }
@@ -71,7 +73,7 @@ async fn process_upsert(
     )
     .bind(incoming.teacher_id)
     .bind(data_type)
-    .bind(&incoming.health_connect_record_id)
+    .bind(&incoming.source_record_id)
     .fetch_one(&mut **transaction)
     .await
     .map_err(persistence_error)?;
@@ -84,7 +86,7 @@ async fn process_upsert(
     )
     .bind(incoming.teacher_id)
     .bind(data_type)
-    .bind(&incoming.health_connect_record_id)
+    .bind(&incoming.source_record_id)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(persistence_error)?;
@@ -98,10 +100,14 @@ async fn process_upsert(
             .try_get("raw_payload_json")
             .map_err(persistence_error)?;
         use std::cmp::Ordering;
-        match incoming
-            .health_connect_last_modified_at
-            .cmp(&existing_modified)
-        {
+        let version_order = match incoming.source {
+            HealthDataSource::HealthConnect => incoming
+                .source_modified_at
+                .expect("Health Connect records require source_modified_at")
+                .cmp(&existing_modified),
+            HealthDataSource::AppleHealth => Ordering::Equal,
+        };
+        match version_order {
             Ordering::Less => return Ok(BatchOperationStatus::Ignored),
             Ordering::Equal if incoming.raw_payload_json == existing_payload => {
                 return Ok(BatchOperationStatus::Ignored)
@@ -110,7 +116,7 @@ async fn process_upsert(
                 return Err(ProcessBatchError::VersionConflict {
                     operation_index,
                     data_type: incoming.data_type(),
-                    health_connect_record_id: incoming.health_connect_record_id,
+                    source_record_id: incoming.source_record_id,
                 })
             }
             Ordering::Greater => {
@@ -136,7 +142,7 @@ async fn process_delete(
     )
     .bind(deletion.teacher_id)
     .bind(data_type_code(deletion.data_type))
-    .bind(&deletion.health_connect_record_id)
+    .bind(&deletion.source_record_id)
     .bind(deletion.deleted_at)
     .execute(&mut **transaction)
     .await
@@ -151,7 +157,7 @@ async fn process_delete(
     )
     .bind(deletion.teacher_id)
     .bind(data_type_code(deletion.data_type))
-    .bind(&deletion.health_connect_record_id)
+    .bind(&deletion.source_record_id)
     .execute(&mut **transaction)
     .await
     .map_err(persistence_error)?;
@@ -164,7 +170,7 @@ async fn insert_record(
 ) -> Result<(), ProcessBatchError> {
     sqlx::query("INSERT INTO health_data_records (id, teacher_id, data_type, health_connect_record_id, health_connect_last_modified_at, client_record_id, client_record_version, start_at, end_at, start_zone_offset_seconds, end_zone_offset_seconds, source, data_origin, recording_method, device, metadata_json, raw_payload_json, quality_flags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'HEALTH_CONNECT',$12,$13,$14,$15,$16,$17)")
         .bind(record.id).bind(record.teacher_id).bind(data_type_code(record.data_type()))
-        .bind(&record.health_connect_record_id).bind(record.health_connect_last_modified_at)
+        .bind(&record.source_record_id).bind(record.source_modified_at)
         .bind(&record.client_record_id).bind(record.client_record_version).bind(record.start_at)
         .bind(record.end_at).bind(record.start_zone_offset_seconds).bind(record.end_zone_offset_seconds)
         .bind(&record.data_origin).bind(recording_method_code(record.recording_method))
@@ -178,7 +184,7 @@ async fn update_record(
     record: &HealthDataRecord,
 ) -> Result<(), ProcessBatchError> {
     sqlx::query("UPDATE health_data_records SET health_connect_last_modified_at=$2, client_record_id=$3, client_record_version=$4, start_at=$5, end_at=$6, start_zone_offset_seconds=$7, end_zone_offset_seconds=$8, data_origin=$9, recording_method=$10, device=$11, metadata_json=$12, raw_payload_json=$13, quality_flags=$14, updated_at=NOW() WHERE id=$1")
-        .bind(record.id).bind(record.health_connect_last_modified_at).bind(&record.client_record_id)
+        .bind(record.id).bind(record.source_modified_at).bind(&record.client_record_id)
         .bind(record.client_record_version).bind(record.start_at).bind(record.end_at)
         .bind(record.start_zone_offset_seconds).bind(record.end_zone_offset_seconds)
         .bind(&record.data_origin).bind(recording_method_code(record.recording_method))
@@ -321,14 +327,17 @@ mod tests {
     ) -> HealthDataRecord {
         let payload = match &data {
             HealthRecordData::HeartRate(value) => json!({"samples": value.samples.len()}),
-            HealthRecordData::Steps(value) => json!({"count": value.count}),
+            HealthRecordData::Steps(value) => json!({"count": value.count.to_string()}),
         };
         HealthDataRecord::new(
             NewHealthDataRecord {
                 id: Uuid::new_v4(),
                 teacher_id,
-                health_connect_record_id: external_id.to_string(),
-                health_connect_last_modified_at: timestamp(modified_minute),
+                source: HealthDataSource::HealthConnect,
+                source_record_id: external_id.to_string(),
+                source_modified_at: Some(timestamp(modified_minute)),
+                source_sync_identifier: None,
+                source_sync_version: None,
                 client_record_id: None,
                 client_record_version: None,
                 start_at: timestamp(0),
@@ -357,11 +366,11 @@ mod tests {
         let samples = vec![
             HeartRateSample {
                 occurred_at: timestamp(1),
-                beats_per_minute: 70,
+                beats_per_minute: 70.into(),
             },
             HeartRateSample {
                 occurred_at: timestamp(1),
-                beats_per_minute: 70,
+                beats_per_minute: 70.into(),
             },
         ];
         let original = record(
@@ -397,7 +406,7 @@ mod tests {
             HealthRecordData::HeartRate(HeartRateRecord {
                 samples: vec![HeartRateSample {
                     occurred_at: timestamp(2),
-                    beats_per_minute: 75,
+                    beats_per_minute: 75.into(),
                 }],
             }),
         );
@@ -420,8 +429,9 @@ mod tests {
 
         let deletion = DeleteHealthData {
             teacher_id,
+            source: HealthDataSource::HealthConnect,
             data_type: HealthDataType::HeartRate,
-            health_connect_record_id: external_id,
+            source_record_id: external_id,
             deleted_at: timestamp(20),
         };
         assert_eq!(
@@ -454,13 +464,13 @@ mod tests {
             teacher_one,
             &external_id,
             10,
-            HealthRecordData::Steps(StepsRecord { count: 10 }),
+            HealthRecordData::Steps(StepsRecord { count: 10.into() }),
         );
         let second = record(
             teacher_two,
             &external_id,
             10,
-            HealthRecordData::Steps(StepsRecord { count: 20 }),
+            HealthRecordData::Steps(StepsRecord { count: 20.into() }),
         );
         repository
             .process_batch(vec![
@@ -477,7 +487,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 2);
-        let mut persisted_counts: Vec<i64> = sqlx::query_scalar(
+        let mut persisted_counts: Vec<rust_decimal::Decimal> = sqlx::query_scalar(
             "SELECT steps.count FROM step_records steps JOIN health_data_records records ON records.id = steps.health_data_record_id WHERE records.health_connect_record_id = $1 ORDER BY steps.count",
         )
         .bind(&external_id)
@@ -485,14 +495,14 @@ mod tests {
         .await
         .unwrap();
         persisted_counts.sort_unstable();
-        assert_eq!(persisted_counts, vec![10, 20]);
+        assert_eq!(persisted_counts, vec![10.into(), 20.into()]);
 
         let transient_id = format!("steps-{}", Uuid::new_v4());
         let conflicting = record(
             teacher_one,
             &external_id,
             10,
-            HealthRecordData::Steps(StepsRecord { count: 99 }),
+            HealthRecordData::Steps(StepsRecord { count: 99.into() }),
         );
         let result = repository
             .process_batch(vec![
@@ -500,7 +510,7 @@ mod tests {
                     teacher_one,
                     &transient_id,
                     10,
-                    HealthRecordData::Steps(StepsRecord { count: 1 }),
+                    HealthRecordData::Steps(StepsRecord { count: 1.into() }),
                 )),
                 BatchOperation::Upsert(conflicting),
             ])

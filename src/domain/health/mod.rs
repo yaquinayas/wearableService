@@ -1,16 +1,17 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
 const MAX_ZONE_OFFSET_SECONDS: i32 = 18 * 60 * 60;
 const FUTURE_TOLERANCE_MINUTES: i64 = 5;
-const MIN_HEART_RATE_BPM: i64 = 1;
-const MAX_HEART_RATE_BPM: i64 = 300;
-const MIN_STEPS_COUNT: i64 = 1;
-const MAX_STEPS_COUNT: i64 = 1_000_000;
+const MIN_HEART_RATE_BPM: Decimal = Decimal::ONE;
+const MAX_HEART_RATE_BPM: Decimal = Decimal::from_parts(300, 0, 0, false, 0);
+const MIN_STEPS_COUNT: Decimal = Decimal::ONE;
+const MAX_STEPS_COUNT: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HealthDataType {
@@ -18,9 +19,10 @@ pub enum HealthDataType {
     Steps,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HealthDataSource {
     HealthConnect,
+    AppleHealth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,7 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HeartRateSample {
     pub occurred_at: DateTime<Utc>,
-    pub beats_per_minute: i64,
+    pub beats_per_minute: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +59,7 @@ pub struct HeartRateRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepsRecord {
-    pub count: i64,
+    pub count: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +88,10 @@ impl HealthRecordData {
 pub struct HealthDataRecord {
     pub id: Uuid,
     pub teacher_id: Uuid,
-    pub health_connect_record_id: String,
-    pub health_connect_last_modified_at: DateTime<Utc>,
+    pub source_record_id: String,
+    pub source_modified_at: Option<DateTime<Utc>>,
+    pub source_sync_identifier: Option<String>,
+    pub source_sync_version: Option<i64>,
     pub client_record_id: Option<String>,
     pub client_record_version: Option<i64>,
     pub start_at: DateTime<Utc>,
@@ -108,8 +112,11 @@ pub struct HealthDataRecord {
 pub struct NewHealthDataRecord {
     pub id: Uuid,
     pub teacher_id: Uuid,
-    pub health_connect_record_id: String,
-    pub health_connect_last_modified_at: DateTime<Utc>,
+    pub source: HealthDataSource,
+    pub source_record_id: String,
+    pub source_modified_at: Option<DateTime<Utc>>,
+    pub source_sync_identifier: Option<String>,
+    pub source_sync_version: Option<i64>,
     pub client_record_id: Option<String>,
     pub client_record_version: Option<i64>,
     pub start_at: DateTime<Utc>,
@@ -153,10 +160,12 @@ impl QualityFlag {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HealthValidationError {
-    #[error("health_connect_record_id no puede estar vacío")]
-    MissingHealthConnectRecordId,
+    #[error("source_record_id no puede estar vacío")]
+    MissingSourceRecordId,
     #[error("data_origin no puede estar vacío")]
     MissingDataOrigin,
+    #[error("source_modified_at es obligatorio para HEALTH_CONNECT")]
+    MissingSourceModifiedAt,
     #[error("metadata_json debe ser un objeto JSON")]
     InvalidMetadata,
     #[error("raw_payload_json debe ser un objeto JSON")]
@@ -168,11 +177,16 @@ impl HealthDataRecord {
         candidate: NewHealthDataRecord,
         server_now: DateTime<Utc>,
     ) -> Result<Self, HealthValidationError> {
-        if candidate.health_connect_record_id.trim().is_empty() {
-            return Err(HealthValidationError::MissingHealthConnectRecordId);
+        if candidate.source_record_id.trim().is_empty() {
+            return Err(HealthValidationError::MissingSourceRecordId);
         }
         if candidate.data_origin.trim().is_empty() {
             return Err(HealthValidationError::MissingDataOrigin);
+        }
+        if candidate.source == HealthDataSource::HealthConnect
+            && candidate.source_modified_at.is_none()
+        {
+            return Err(HealthValidationError::MissingSourceModifiedAt);
         }
         if !candidate.metadata_json.is_object() {
             return Err(HealthValidationError::InvalidMetadata);
@@ -184,15 +198,17 @@ impl HealthDataRecord {
         Ok(Self {
             id: candidate.id,
             teacher_id: candidate.teacher_id,
-            health_connect_record_id: candidate.health_connect_record_id,
-            health_connect_last_modified_at: candidate.health_connect_last_modified_at,
+            source_record_id: candidate.source_record_id,
+            source_modified_at: candidate.source_modified_at,
+            source_sync_identifier: candidate.source_sync_identifier,
+            source_sync_version: candidate.source_sync_version,
             client_record_id: candidate.client_record_id,
             client_record_version: candidate.client_record_version,
             start_at: candidate.start_at,
             end_at: candidate.end_at,
             start_zone_offset_seconds: candidate.start_zone_offset_seconds,
             end_zone_offset_seconds: candidate.end_zone_offset_seconds,
-            source: HealthDataSource::HealthConnect,
+            source: candidate.source,
             data_origin: candidate.data_origin,
             recording_method: candidate.recording_method,
             device: candidate.device,
@@ -232,7 +248,9 @@ fn calculate_quality_flags(
     }
     if record.start_at > future_limit
         || record.end_at > future_limit
-        || record.health_connect_last_modified_at > future_limit
+        || record
+            .source_modified_at
+            .is_some_and(|modified_at| modified_at > future_limit)
     {
         flags.insert(QualityFlag::TimestampInFuture);
     }
@@ -282,8 +300,11 @@ mod tests {
         NewHealthDataRecord {
             id: Uuid::new_v4(),
             teacher_id: Uuid::new_v4(),
-            health_connect_record_id: "hc-record-001".to_string(),
-            health_connect_last_modified_at: timestamp(14, 10),
+            source: HealthDataSource::HealthConnect,
+            source_record_id: "hc-record-001".to_string(),
+            source_modified_at: Some(timestamp(14, 10)),
+            source_sync_identifier: None,
+            source_sync_version: None,
             client_record_id: None,
             client_record_version: None,
             start_at: timestamp(14, 0),
@@ -318,15 +339,15 @@ mod tests {
         let samples = vec![
             HeartRateSample {
                 occurred_at: timestamp(14, 6),
-                beats_per_minute: -1,
+                beats_per_minute: Decimal::NEGATIVE_ONE,
             },
             HeartRateSample {
                 occurred_at: timestamp(13, 59),
-                beats_per_minute: 80,
+                beats_per_minute: Decimal::from(80),
             },
             HeartRateSample {
                 occurred_at: timestamp(13, 59),
-                beats_per_minute: 80,
+                beats_per_minute: Decimal::from(80),
             },
         ];
         let mut candidate = base_record(HealthRecordData::HeartRate(HeartRateRecord { samples }));
@@ -349,7 +370,9 @@ mod tests {
 
     #[test]
     fn accepts_anomalous_steps_without_changing_the_original_value() {
-        let mut candidate = base_record(HealthRecordData::Steps(StepsRecord { count: -42 }));
+        let mut candidate = base_record(HealthRecordData::Steps(StepsRecord {
+            count: Decimal::from(-42),
+        }));
         candidate.start_at = timestamp(14, 5);
         candidate.end_at = timestamp(14, 0);
         let record = HealthDataRecord::new(candidate, timestamp(14, 10)).unwrap();
@@ -362,23 +385,29 @@ mod tests {
         );
         assert_eq!(
             record.data,
-            HealthRecordData::Steps(StepsRecord { count: -42 })
+            HealthRecordData::Steps(StepsRecord {
+                count: Decimal::from(-42)
+            })
         );
     }
 
     #[test]
     fn rejects_missing_external_identity() {
-        let mut candidate = base_record(HealthRecordData::Steps(StepsRecord { count: 1 }));
-        candidate.health_connect_record_id = "  ".to_string();
+        let mut candidate = base_record(HealthRecordData::Steps(StepsRecord {
+            count: Decimal::ONE,
+        }));
+        candidate.source_record_id = "  ".to_string();
         assert_eq!(
             HealthDataRecord::new(candidate, timestamp(14, 10)),
-            Err(HealthValidationError::MissingHealthConnectRecordId)
+            Err(HealthValidationError::MissingSourceRecordId)
         );
     }
 
     #[test]
     fn rejects_values_that_are_not_json_objects() {
-        let mut candidate = base_record(HealthRecordData::Steps(StepsRecord { count: 1 }));
+        let mut candidate = base_record(HealthRecordData::Steps(StepsRecord {
+            count: Decimal::ONE,
+        }));
         candidate.metadata_json = json!([]);
         assert_eq!(
             HealthDataRecord::new(candidate, timestamp(14, 10)),

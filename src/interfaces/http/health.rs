@@ -5,6 +5,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -231,7 +232,7 @@ pub async fn post_batch(
                 .map(|result| OperationResultDto {
                     operation_index: result.operation_index,
                     data_type: data_type_code(result.data_type),
-                    health_connect_record_id: result.health_connect_record_id,
+                    health_connect_record_id: result.source_record_id,
                     status: status_code(result.status),
                 })
                 .collect(),
@@ -267,8 +268,9 @@ fn map_operation(
                 })?;
             Ok(BatchOperation::Delete(DeleteHealthData {
                 teacher_id,
+                source: crate::domain::health::HealthDataSource::HealthConnect,
                 data_type: dto.data_type.into(),
-                health_connect_record_id: id,
+                source_record_id: id,
                 deleted_at: server_now,
             }))
         }
@@ -300,7 +302,7 @@ fn map_operation(
                                 .into_iter()
                                 .map(|sample| HeartRateSample {
                                     occurred_at: sample.occurred_at,
-                                    beats_per_minute: sample.beats_per_minute,
+                                    beats_per_minute: Decimal::from(sample.beats_per_minute),
                                 })
                                 .collect(),
                         }),
@@ -317,7 +319,7 @@ fn map_operation(
                         raw,
                         parsed.common,
                         HealthRecordData::Steps(StepsRecord {
-                            count: parsed.count,
+                            count: Decimal::from(parsed.count),
                         }),
                     )?
                 }
@@ -358,8 +360,11 @@ fn build_record(
         NewHealthDataRecord {
             id: Uuid::new_v4(),
             teacher_id,
-            health_connect_record_id: common.health_connect_record_id,
-            health_connect_last_modified_at: common.last_modified_at,
+            source: crate::domain::health::HealthDataSource::HealthConnect,
+            source_record_id: common.health_connect_record_id,
+            source_modified_at: Some(common.last_modified_at),
+            source_sync_identifier: None,
+            source_sync_version: None,
             client_record_id: common.client_record_id,
             client_record_version: common.client_record_version,
             start_at: common.start_at,
@@ -495,7 +500,7 @@ fn map_batch_error(value: ProcessBatchError) -> ErrorResponse {
         ProcessBatchError::VersionConflict {
             operation_index,
             data_type,
-            health_connect_record_id,
+            source_record_id,
         } => ErrorResponse {
             status: StatusCode::CONFLICT,
             body: ErrorResponseDto {
@@ -503,7 +508,7 @@ fn map_batch_error(value: ProcessBatchError) -> ErrorResponse {
                 error: "La misma versión contiene datos diferentes.".to_string(),
                 operation_index: Some(operation_index),
                 data_type: Some(data_type_code(data_type)),
-                health_connect_record_id: Some(health_connect_record_id),
+                health_connect_record_id: Some(source_record_id),
             },
         },
     }

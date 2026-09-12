@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::domain::health::{HealthDataRecord, HealthDataType};
+use crate::domain::health::{HealthDataRecord, HealthDataSource, HealthDataType};
 
 pub const MAX_BATCH_OPERATIONS: usize = 1_000;
 
@@ -26,10 +26,10 @@ impl BatchOperation {
         }
     }
 
-    pub fn health_connect_record_id(&self) -> &str {
+    pub fn source_record_id(&self) -> &str {
         match self {
-            Self::Upsert(record) => &record.health_connect_record_id,
-            Self::Delete(deletion) => &deletion.health_connect_record_id,
+            Self::Upsert(record) => &record.source_record_id,
+            Self::Delete(deletion) => &deletion.source_record_id,
         }
     }
 }
@@ -37,8 +37,9 @@ impl BatchOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteHealthData {
     pub teacher_id: Uuid,
+    pub source: HealthDataSource,
     pub data_type: HealthDataType,
-    pub health_connect_record_id: String,
+    pub source_record_id: String,
     pub deleted_at: DateTime<Utc>,
 }
 
@@ -56,7 +57,7 @@ pub struct ProcessBatchResponse {
 pub struct BatchOperationResult {
     pub operation_index: usize,
     pub data_type: HealthDataType,
-    pub health_connect_record_id: String,
+    pub source_record_id: String,
     pub status: BatchOperationStatus,
 }
 
@@ -78,7 +79,7 @@ pub enum ProcessBatchError {
     VersionConflict {
         operation_index: usize,
         data_type: HealthDataType,
-        health_connect_record_id: String,
+        source_record_id: String,
     },
     #[error("No fue posible persistir el batch")]
     Persistence,
@@ -116,16 +117,18 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HealthRecordIdentity {
     pub teacher_id: Uuid,
+    pub source: HealthDataSource,
     pub data_type: HealthDataType,
-    pub health_connect_record_id: String,
+    pub source_record_id: String,
 }
 
 impl From<&HealthDataRecord> for HealthRecordIdentity {
     fn from(record: &HealthDataRecord) -> Self {
         Self {
             teacher_id: record.teacher_id,
+            source: record.source,
             data_type: record.data_type(),
-            health_connect_record_id: record.health_connect_record_id.clone(),
+            source_record_id: record.source_record_id.clone(),
         }
     }
 }
@@ -134,8 +137,9 @@ impl From<&DeleteHealthData> for HealthRecordIdentity {
     fn from(deletion: &DeleteHealthData) -> Self {
         Self {
             teacher_id: deletion.teacher_id,
+            source: deletion.source,
             data_type: deletion.data_type,
-            health_connect_record_id: deletion.health_connect_record_id.clone(),
+            source_record_id: deletion.source_record_id.clone(),
         }
     }
 }
@@ -239,7 +243,7 @@ impl HealthDataRepository for InMemoryHealthDataRepository {
 
         for (operation_index, operation) in operations.into_iter().enumerate() {
             let data_type = operation.data_type();
-            let health_connect_record_id = operation.health_connect_record_id().to_string();
+            let source_record_id = operation.source_record_id().to_string();
             let status = match operation {
                 BatchOperation::Delete(deletion) => {
                     let identity = HealthRecordIdentity::from(&deletion);
@@ -256,10 +260,7 @@ impl HealthDataRepository for InMemoryHealthDataRepository {
                         BatchOperationStatus::Ignored
                     } else if let Some(existing) = records.get(&identity) {
                         use std::cmp::Ordering;
-                        match incoming
-                            .health_connect_last_modified_at
-                            .cmp(&existing.health_connect_last_modified_at)
-                        {
+                        match compare_versions(&incoming, existing) {
                             Ordering::Less => BatchOperationStatus::Ignored,
                             Ordering::Equal
                                 if incoming.raw_payload_json == existing.raw_payload_json =>
@@ -270,7 +271,7 @@ impl HealthDataRepository for InMemoryHealthDataRepository {
                                 return Err(ProcessBatchError::VersionConflict {
                                     operation_index,
                                     data_type,
-                                    health_connect_record_id,
+                                    source_record_id,
                                 })
                             }
                             Ordering::Greater => {
@@ -288,7 +289,7 @@ impl HealthDataRepository for InMemoryHealthDataRepository {
             results.push(BatchOperationResult {
                 operation_index,
                 data_type,
-                health_connect_record_id,
+                source_record_id,
                 status,
             });
         }
@@ -296,6 +297,23 @@ impl HealthDataRepository for InMemoryHealthDataRepository {
         state.records = records;
         state.tombstones = tombstones;
         Ok(results)
+    }
+}
+
+fn compare_versions(
+    incoming: &HealthDataRecord,
+    existing: &HealthDataRecord,
+) -> std::cmp::Ordering {
+    match incoming.source {
+        HealthDataSource::HealthConnect => incoming
+            .source_modified_at
+            .expect("Health Connect records require source_modified_at")
+            .cmp(
+                &existing
+                    .source_modified_at
+                    .expect("Health Connect records require source_modified_at"),
+            ),
+        HealthDataSource::AppleHealth => std::cmp::Ordering::Equal,
     }
 }
 
@@ -318,8 +336,11 @@ mod tests {
             NewHealthDataRecord {
                 id: Uuid::new_v4(),
                 teacher_id,
-                health_connect_record_id: id.to_string(),
-                health_connect_last_modified_at: timestamp(modified_minute),
+                source: HealthDataSource::HealthConnect,
+                source_record_id: id.to_string(),
+                source_modified_at: Some(timestamp(modified_minute)),
+                source_sync_identifier: None,
+                source_sync_version: None,
                 client_record_id: None,
                 client_record_version: None,
                 start_at: timestamp(0),
@@ -331,7 +352,39 @@ mod tests {
                 device: None,
                 metadata_json: json!({}),
                 raw_payload_json: json!({"count": count}),
-                data: HealthRecordData::Steps(StepsRecord { count }),
+                data: HealthRecordData::Steps(StepsRecord {
+                    count: count.into(),
+                }),
+            },
+            timestamp(20),
+        )
+        .unwrap()
+    }
+
+    fn apple_record(teacher_id: Uuid, id: &str, count: i64) -> HealthDataRecord {
+        HealthDataRecord::new(
+            NewHealthDataRecord {
+                id: Uuid::new_v4(),
+                teacher_id,
+                source: HealthDataSource::AppleHealth,
+                source_record_id: id.to_string(),
+                source_modified_at: None,
+                source_sync_identifier: None,
+                source_sync_version: None,
+                client_record_id: None,
+                client_record_version: None,
+                start_at: timestamp(0),
+                end_at: timestamp(5),
+                start_zone_offset_seconds: None,
+                end_zone_offset_seconds: None,
+                data_origin: "com.apple.health".to_string(),
+                recording_method: RecordingMethod::Unknown,
+                device: None,
+                metadata_json: json!({}),
+                raw_payload_json: json!({"value": count}),
+                data: HealthRecordData::Steps(StepsRecord {
+                    count: count.into(),
+                }),
             },
             timestamp(20),
         )
@@ -388,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             repository.record(&identity).unwrap().data,
-            HealthRecordData::Steps(StepsRecord { count: 20 })
+            HealthRecordData::Steps(StepsRecord { count: 20.into() })
         );
     }
 
@@ -431,8 +484,9 @@ mod tests {
         let teacher_id = Uuid::new_v4();
         let deletion = DeleteHealthData {
             teacher_id,
+            source: HealthDataSource::HealthConnect,
             data_type: HealthDataType::Steps,
-            health_connect_record_id: "steps-1".to_string(),
+            source_record_id: "steps-1".to_string(),
             deleted_at: timestamp(20),
         };
         let statuses = repository
@@ -453,6 +507,76 @@ mod tests {
                 BatchOperationStatus::Ignored,
                 BatchOperationStatus::Ignored
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn isolates_the_same_source_id_between_health_ecosystems() {
+        let repository = InMemoryHealthDataRepository::default();
+        let teacher_id = Uuid::new_v4();
+        let health_connect = record(teacher_id, "shared-id", 10, 10);
+        let apple_health = apple_record(teacher_id, "shared-id", 20);
+
+        let results = repository
+            .process_batch(vec![
+                BatchOperation::Upsert(health_connect),
+                BatchOperation::Upsert(apple_health),
+            ])
+            .await
+            .unwrap();
+
+        assert!(results
+            .iter()
+            .all(|result| result.status == BatchOperationStatus::Accepted));
+    }
+
+    #[tokio::test]
+    async fn apple_health_uuid_is_immutable_and_tombstone_is_source_scoped() {
+        let repository = InMemoryHealthDataRepository::default();
+        let teacher_id = Uuid::new_v4();
+        let original = apple_record(teacher_id, "apple-id", 10);
+        repository
+            .process_batch(vec![BatchOperation::Upsert(original.clone())])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repository
+                .process_batch(vec![BatchOperation::Upsert(original)])
+                .await
+                .unwrap()[0]
+                .status,
+            BatchOperationStatus::Ignored
+        );
+        assert!(matches!(
+            repository
+                .process_batch(vec![BatchOperation::Upsert(apple_record(
+                    teacher_id, "apple-id", 11
+                ))])
+                .await,
+            Err(ProcessBatchError::VersionConflict { .. })
+        ));
+
+        let deletion = DeleteHealthData {
+            teacher_id,
+            source: HealthDataSource::AppleHealth,
+            data_type: HealthDataType::Steps,
+            source_record_id: "apple-id".to_string(),
+            deleted_at: timestamp(20),
+        };
+        repository
+            .process_batch(vec![BatchOperation::Delete(deletion)])
+            .await
+            .unwrap();
+        assert_eq!(
+            repository
+                .process_batch(vec![BatchOperation::Upsert(apple_record(
+                    teacher_id, "apple-id", 10
+                ))])
+                .await
+                .unwrap()[0]
+                .status,
+            BatchOperationStatus::Ignored
         );
     }
 }
