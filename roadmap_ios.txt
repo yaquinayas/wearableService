@@ -576,14 +576,14 @@ Estado: COMPLETADO.
 
 SPRINT IOS 2 — Migración PostgreSQL
 
-- [ ] Crear migración incremental con backfill HEALTH_CONNECT.
-- [ ] Cambiar constraints de source, identidad y tombstone.
-- [ ] Adaptar repositorio PostgreSQL a ambas fuentes.
-- [ ] Validar datos Android previos a la migración.
+- [x] Crear migración incremental con backfill HEALTH_CONNECT.
+- [x] Cambiar constraints de source, identidad y tombstone.
+- [x] Adaptar repositorio PostgreSQL a ambas fuentes.
+- [x] Validar datos Android previos a la migración.
 - [ ] Validar rollback de migración en base de prueba.
-- [ ] Probar HEART_RATE y STEPS APPLE_HEALTH.
-- [ ] Probar coexistencia de UUID iguales entre fuentes.
-- [ ] Actualizar docs/database/schema.sql.
+- [x] Probar HEART_RATE y STEPS APPLE_HEALTH.
+- [x] Probar coexistencia de UUID iguales entre fuentes.
+- [x] Actualizar docs/database/schema.sql.
 
 SPRINT IOS 3 — Endpoint iOS
 

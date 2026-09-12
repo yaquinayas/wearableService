@@ -21,10 +21,24 @@ impl PostgresHealthDataRepository {
         Self { pool }
     }
 
-    pub async fn apply_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-        sqlx::raw_sql(include_str!("../../../../docs/database/schema.sql"))
-            .execute(pool)
-            .await?;
+    pub async fn apply_schema(
+        pool: &PgPool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let schema_exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.health_data_records') IS NOT NULL")
+                .fetch_one(pool)
+                .await?;
+        if schema_exists {
+            sqlx::migrate!("./migrations").run(pool).await?;
+            sqlx::raw_sql(include_str!("../../../../docs/database/schema.sql"))
+                .execute(pool)
+                .await?;
+        } else {
+            sqlx::raw_sql(include_str!("../../../../docs/database/schema.sql"))
+                .execute(pool)
+                .await?;
+            sqlx::migrate!("./migrations").run(pool).await?;
+        }
         Ok(())
     }
 }
@@ -69,9 +83,10 @@ async fn process_upsert(
 ) -> Result<BatchOperationStatus, ProcessBatchError> {
     let data_type = data_type_code(incoming.data_type());
     let tombstone_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM health_data_deletions WHERE teacher_id = $1 AND data_type = $2 AND health_connect_record_id = $3)",
+        "SELECT EXISTS(SELECT 1 FROM health_data_deletions WHERE teacher_id = $1 AND source = $2 AND data_type = $3 AND source_record_id = $4)",
     )
     .bind(incoming.teacher_id)
+    .bind(source_code(incoming.source))
     .bind(data_type)
     .bind(&incoming.source_record_id)
     .fetch_one(&mut **transaction)
@@ -82,9 +97,10 @@ async fn process_upsert(
     }
 
     let existing = sqlx::query(
-        "SELECT id, health_connect_last_modified_at, raw_payload_json FROM health_data_records WHERE teacher_id = $1 AND data_type = $2 AND health_connect_record_id = $3 FOR UPDATE",
+        "SELECT id, source_modified_at, raw_payload_json FROM health_data_records WHERE teacher_id = $1 AND source = $2 AND data_type = $3 AND source_record_id = $4 FOR UPDATE",
     )
     .bind(incoming.teacher_id)
+    .bind(source_code(incoming.source))
     .bind(data_type)
     .bind(&incoming.source_record_id)
     .fetch_optional(&mut **transaction)
@@ -93,8 +109,8 @@ async fn process_upsert(
 
     if let Some(existing) = existing {
         let existing_id = existing.try_get("id").map_err(persistence_error)?;
-        let existing_modified = existing
-            .try_get("health_connect_last_modified_at")
+        let existing_modified: Option<chrono::DateTime<chrono::Utc>> = existing
+            .try_get("source_modified_at")
             .map_err(persistence_error)?;
         let existing_payload: Value = existing
             .try_get("raw_payload_json")
@@ -104,7 +120,10 @@ async fn process_upsert(
             HealthDataSource::HealthConnect => incoming
                 .source_modified_at
                 .expect("Health Connect records require source_modified_at")
-                .cmp(&existing_modified),
+                .cmp(
+                    &existing_modified
+                        .expect("Persisted Health Connect records require source_modified_at"),
+                ),
             HealthDataSource::AppleHealth => Ordering::Equal,
         };
         match version_order {
@@ -138,9 +157,10 @@ async fn process_delete(
     deletion: DeleteHealthData,
 ) -> Result<BatchOperationStatus, ProcessBatchError> {
     let inserted = sqlx::query(
-        "INSERT INTO health_data_deletions (teacher_id, data_type, health_connect_record_id, deleted_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        "INSERT INTO health_data_deletions (teacher_id, source, data_type, source_record_id, deleted_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
     )
     .bind(deletion.teacher_id)
+    .bind(source_code(deletion.source))
     .bind(data_type_code(deletion.data_type))
     .bind(&deletion.source_record_id)
     .bind(deletion.deleted_at)
@@ -153,9 +173,10 @@ async fn process_delete(
         return Ok(BatchOperationStatus::Ignored);
     }
     sqlx::query(
-        "DELETE FROM health_data_records WHERE teacher_id = $1 AND data_type = $2 AND health_connect_record_id = $3",
+        "DELETE FROM health_data_records WHERE teacher_id = $1 AND source = $2 AND data_type = $3 AND source_record_id = $4",
     )
     .bind(deletion.teacher_id)
+    .bind(source_code(deletion.source))
     .bind(data_type_code(deletion.data_type))
     .bind(&deletion.source_record_id)
     .execute(&mut **transaction)
@@ -168,9 +189,10 @@ async fn insert_record(
     transaction: &mut Transaction<'_, Postgres>,
     record: &HealthDataRecord,
 ) -> Result<(), ProcessBatchError> {
-    sqlx::query("INSERT INTO health_data_records (id, teacher_id, data_type, health_connect_record_id, health_connect_last_modified_at, client_record_id, client_record_version, start_at, end_at, start_zone_offset_seconds, end_zone_offset_seconds, source, data_origin, recording_method, device, metadata_json, raw_payload_json, quality_flags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'HEALTH_CONNECT',$12,$13,$14,$15,$16,$17)")
-        .bind(record.id).bind(record.teacher_id).bind(data_type_code(record.data_type()))
-        .bind(&record.source_record_id).bind(record.source_modified_at)
+    sqlx::query("INSERT INTO health_data_records (id, teacher_id, source, data_type, source_record_id, source_modified_at, source_sync_identifier, source_sync_version, client_record_id, client_record_version, start_at, end_at, start_zone_offset_seconds, end_zone_offset_seconds, data_origin, recording_method, device, metadata_json, raw_payload_json, quality_flags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)")
+        .bind(record.id).bind(record.teacher_id).bind(source_code(record.source))
+        .bind(data_type_code(record.data_type())).bind(&record.source_record_id).bind(record.source_modified_at)
+        .bind(&record.source_sync_identifier).bind(record.source_sync_version)
         .bind(&record.client_record_id).bind(record.client_record_version).bind(record.start_at)
         .bind(record.end_at).bind(record.start_zone_offset_seconds).bind(record.end_zone_offset_seconds)
         .bind(&record.data_origin).bind(recording_method_code(record.recording_method))
@@ -183,8 +205,9 @@ async fn update_record(
     transaction: &mut Transaction<'_, Postgres>,
     record: &HealthDataRecord,
 ) -> Result<(), ProcessBatchError> {
-    sqlx::query("UPDATE health_data_records SET health_connect_last_modified_at=$2, client_record_id=$3, client_record_version=$4, start_at=$5, end_at=$6, start_zone_offset_seconds=$7, end_zone_offset_seconds=$8, data_origin=$9, recording_method=$10, device=$11, metadata_json=$12, raw_payload_json=$13, quality_flags=$14, updated_at=NOW() WHERE id=$1")
-        .bind(record.id).bind(record.source_modified_at).bind(&record.client_record_id)
+    sqlx::query("UPDATE health_data_records SET source_modified_at=$2, source_sync_identifier=$3, source_sync_version=$4, client_record_id=$5, client_record_version=$6, start_at=$7, end_at=$8, start_zone_offset_seconds=$9, end_zone_offset_seconds=$10, data_origin=$11, recording_method=$12, device=$13, metadata_json=$14, raw_payload_json=$15, quality_flags=$16, updated_at=NOW() WHERE id=$1")
+        .bind(record.id).bind(record.source_modified_at).bind(&record.source_sync_identifier)
+        .bind(record.source_sync_version).bind(&record.client_record_id)
         .bind(record.client_record_version).bind(record.start_at).bind(record.end_at)
         .bind(record.start_zone_offset_seconds).bind(record.end_zone_offset_seconds)
         .bind(&record.data_origin).bind(recording_method_code(record.recording_method))
@@ -240,6 +263,13 @@ fn data_type_code(data_type: HealthDataType) -> &'static str {
     match data_type {
         HealthDataType::HeartRate => "HEART_RATE",
         HealthDataType::Steps => "STEPS",
+    }
+}
+
+fn source_code(source: HealthDataSource) -> &'static str {
+    match source {
+        HealthDataSource::HealthConnect => "HEALTH_CONNECT",
+        HealthDataSource::AppleHealth => "APPLE_HEALTH",
     }
 }
 
@@ -299,19 +329,26 @@ mod tests {
             .await
             .expect("No fue posible aplicar el esquema de pruebas");
         let origin_constraint: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conname = 'uq_health_data_records_origin')",
+            "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conname = 'uq_health_data_records_source_origin')",
         )
         .fetch_one(&pool)
         .await
         .expect("No fue posible verificar constraints");
         let occurred_index: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE indexname = 'idx_health_data_records_teacher_type_occurred')",
+            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE indexname = 'idx_health_data_records_teacher_source_type_occurred')",
         )
         .fetch_one(&pool)
         .await
         .expect("No fue posible verificar índices");
         assert!(origin_constraint);
         assert!(occurred_index);
+        let missing_backfill: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM health_data_records WHERE source_record_id IS NULL OR source IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("No fue posible verificar el backfill");
+        assert_eq!(missing_backfill, 0);
         Some((pool.clone(), PostgresHealthDataRepository::new(pool)))
     }
 
@@ -349,6 +386,38 @@ mod tests {
                 device: None,
                 metadata_json: json!({}),
                 raw_payload_json: payload,
+                data,
+            },
+            timestamp(20),
+        )
+        .unwrap()
+    }
+
+    fn apple_record(
+        teacher_id: Uuid,
+        external_id: &str,
+        data: HealthRecordData,
+    ) -> HealthDataRecord {
+        HealthDataRecord::new(
+            NewHealthDataRecord {
+                id: Uuid::new_v4(),
+                teacher_id,
+                source: HealthDataSource::AppleHealth,
+                source_record_id: external_id.to_string(),
+                source_modified_at: None,
+                source_sync_identifier: None,
+                source_sync_version: None,
+                client_record_id: None,
+                client_record_version: None,
+                start_at: timestamp(0),
+                end_at: timestamp(5),
+                start_zone_offset_seconds: None,
+                end_zone_offset_seconds: None,
+                data_origin: "com.apple.health".to_string(),
+                recording_method: RecordingMethod::Unknown,
+                device: None,
+                metadata_json: json!({}),
+                raw_payload_json: json!({"source": "APPLE_HEALTH", "id": external_id}),
                 data,
             },
             timestamp(20),
@@ -480,7 +549,7 @@ mod tests {
             .await
             .unwrap();
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM health_data_records WHERE health_connect_record_id = $1",
+            "SELECT COUNT(*) FROM health_data_records WHERE source_record_id = $1",
         )
         .bind(&external_id)
         .fetch_one(&pool)
@@ -488,7 +557,7 @@ mod tests {
         .unwrap();
         assert_eq!(count, 2);
         let mut persisted_counts: Vec<rust_decimal::Decimal> = sqlx::query_scalar(
-            "SELECT steps.count FROM step_records steps JOIN health_data_records records ON records.id = steps.health_data_record_id WHERE records.health_connect_record_id = $1 ORDER BY steps.count",
+            "SELECT steps.count FROM step_records steps JOIN health_data_records records ON records.id = steps.health_data_record_id WHERE records.source_record_id = $1 ORDER BY steps.count",
         )
         .bind(&external_id)
         .fetch_all(&pool)
@@ -523,7 +592,7 @@ mod tests {
             })
         ));
         let transient_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM health_data_records WHERE teacher_id = $1 AND health_connect_record_id = $2",
+            "SELECT COUNT(*) FROM health_data_records WHERE teacher_id = $1 AND source_record_id = $2",
         )
         .bind(teacher_one)
         .bind(transient_id)
@@ -531,5 +600,56 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(transient_count, 0);
+    }
+
+    #[tokio::test]
+    async fn persists_apple_health_decimals_and_isolates_sources() {
+        let Some((pool, repository)) = repository().await else {
+            return;
+        };
+        let teacher_id = Uuid::new_v4();
+        let external_id = format!("shared-{}", Uuid::new_v4());
+        let apple_value = rust_decimal::Decimal::new(7825, 2);
+        let apple = apple_record(
+            teacher_id,
+            &external_id,
+            HealthRecordData::HeartRate(HeartRateRecord {
+                samples: vec![HeartRateSample {
+                    occurred_at: timestamp(1),
+                    beats_per_minute: apple_value,
+                }],
+            }),
+        );
+        let android = record(
+            teacher_id,
+            &external_id,
+            10,
+            HealthRecordData::HeartRate(HeartRateRecord {
+                samples: vec![HeartRateSample {
+                    occurred_at: timestamp(1),
+                    beats_per_minute: 78.into(),
+                }],
+            }),
+        );
+
+        let results = repository
+            .process_batch(vec![
+                BatchOperation::Upsert(apple.clone()),
+                BatchOperation::Upsert(android),
+            ])
+            .await
+            .unwrap();
+        assert!(results
+            .iter()
+            .all(|result| result.status == BatchOperationStatus::Accepted));
+
+        let persisted: rust_decimal::Decimal = sqlx::query_scalar(
+            "SELECT samples.beats_per_minute FROM heart_rate_samples samples JOIN health_data_records records ON records.id = samples.health_data_record_id WHERE records.id = $1 AND records.source = 'APPLE_HEALTH'",
+        )
+        .bind(apple.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted, apple_value);
     }
 }
