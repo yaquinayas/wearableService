@@ -9,7 +9,5 @@
 !docs/
 !docs/database/
 !docs/database/schema.sql
-!keys/
-!keys/public.pem
 !Dockerfile
 !.dockerignore
