@@ -1,0 +1,254 @@
+PROPUESTA — REDUCCIÓN DE REDUNDANCIA EN STORAGE IOS
+===================================================
+
+Estado: PRIMER CAMBIO IMPLEMENTADO.
+Fecha: 2026-09-14.
+Alcance: registros APPLE_HEALTH en health_data_records.
+
+
+1. PROBLEMA OBSERVADO
+=====================
+
+Actualmente una muestra iOS puede persistir la misma información en cinco
+representaciones:
+
+- columnas estructuradas de health_data_records;
+- columna device;
+- metadata_json;
+- raw_payload_json;
+- tabla especializada heart_rate_samples o step_records.
+
+Ejemplos de duplicación:
+
+- apple_health_sample_id también se conserva como source_record_id;
+- start_at, end_at y data_origin existen como columnas y en raw_payload_json;
+- value existe en raw_payload_json y en la tabla especializada;
+- device existe como proyección reducida en device, completo en metadata_json y
+  nuevamente en raw_payload_json;
+- source_revision existe en metadata_json y raw_payload_json;
+- additional_metadata existe en metadata_json y raw_payload_json.
+
+La duplicación no es completamente accidental. raw_payload_json se utiliza hoy
+para comparar el contenido de dos UPSERT con el mismo UUID HealthKit:
+
+- mismo raw_payload_json: IGNORED;
+- raw_payload_json diferente: VERSION_CONFLICT.
+
+También conserva el request recibido para trazabilidad. Eliminarlo sin reemplazar
+esas funciones cambiaría la idempotencia aprobada y reduciría la capacidad de
+auditoría.
+
+
+2. INTERPRETACIÓN DE DEVICE Y SOURCE_REVISION
+=============================================
+
+Aunque algunos valores coincidan, device y source_revision representan cosas
+distintas:
+
+- device describe el dispositivo asociado a la muestra cuando HealthKit lo
+  entrega;
+- source_revision describe la aplicación o fuente que escribió la muestra y el
+  entorno donde se ejecutó.
+
+En una muestra escrita por Apple Health ambos pueden describir un iPhone y sus
+valores pueden coincidir. No deben fusionarse por igualdad textual porque esa
+coincidencia no está garantizada para otras fuentes.
+
+En el ejemplo de Zepp:
+
+    source_revision.name              = Zepp
+    source_revision.bundle_identifier = com.huami.watch
+    source_revision.product_type      = iPhone16,1
+    device                            = null
+
+La información permite atribuir la escritura a la aplicación Zepp. No permite
+afirmar qué modelo de Amazfit produjo la medición. product_type = iPhone16,1
+describe el dispositivo donde se ejecutó la fuente, no necesariamente el
+wearable que originó el dato. Debe conservarse esa distinción y no inferir el
+fabricante o modelo del wearable.
+
+source_revision.name puede contener el nombre configurado por la persona, como
+en el ejemplo recibido. Debe tratarse como dato potencialmente identificable y
+no utilizarse como identificador técnico. Para análisis y filtros debe preferirse
+bundle_identifier/data_origin.
+
+
+3. PROPUESTA RECOMENDADA PARA EL PRIMER CAMBIO
+==============================================
+
+Aplicar una reducción incremental exclusiva al mapping APPLE_HEALTH, sin cambiar
+el request HTTP ni las tablas.
+
+3.1. Columnas estructuradas
+
+Mantener como fuente principal para identidad, consultas y análisis:
+
+    source_record_id
+    source
+    data_type
+    start_at
+    end_at
+    data_origin
+    source_sync_identifier
+    source_sync_version
+    recording_method
+    device
+    quality_flags
+
+Mantener value únicamente en la tabla especializada:
+
+    HEART_RATE -> heart_rate_samples.beats_per_minute
+    STEPS      -> step_records.count
+
+3.2. device
+
+Mantener la proyección compacta actual:
+
+    {
+      "type": "iPhone",
+      "model": "iPhone",
+      "manufacturer": "Apple Inc."
+    }
+
+Esta columna permite consultas comunes sin recorrer JSON profundo. No agregar
+hardware_version, firmware_version, software_version ni identificadores a esta
+proyección mientras no exista un requisito de consulta para ellos.
+
+3.3. metadata_json
+
+Para APPLE_HEALTH, almacenar exclusivamente el contenido recibido en
+additional_metadata, aplicando la misma regla utilizada por HEALTH_CONNECT.
+
+Si additional_metadata es vacío o se omite:
+
+    {}
+
+Si contiene campos aprobados:
+
+    {
+      "external_uuid": "research-id"
+    }
+
+No copiar device, source_revision, time_zone ni was_user_entered dentro de
+metadata_json. Esos datos continúan disponibles en raw_payload_json; la
+proyección consultable de device permanece en su columna propia.
+
+3.4. raw_payload_json
+
+Mantener inicialmente el objeto record recibido, sin cambios. Es la referencia
+de auditoría y forma parte de la política ejecutable de idempotencia HealthKit.
+
+Esta decisión conserva cierta redundancia de forma intencional. El primer cambio
+elimina la copia adicional de device y los valores null/vacíos de metadata_json,
+sin modificar el significado de un reintento ni la evidencia del request.
+
+
+4. SEGUNDA ETAPA OPCIONAL
+========================
+
+Evaluarla solo después de medir el tamaño real de la tabla y demostrar que
+raw_payload_json representa un costo relevante.
+
+La segunda etapa podría:
+
+1. Definir una representación canónica versionada del contenido HealthKit.
+2. Calcular un content_hash sobre todos los campos que determinan igualdad.
+3. Usar source_record_id + content_hash para decidir IGNORED o VERSION_CONFLICT.
+4. Dejar raw_payload_json nullable para APPLE_HEALTH o trasladarlo a una tabla de
+   auditoría con una política explícita de retención.
+
+El hash tendría que incluir, como mínimo:
+
+    data_type
+    source_record_id
+    start_at
+    end_at
+    data_origin
+    value
+    unit
+    sync_identifier
+    sync_version
+    source_revision
+    device
+    time_zone
+    was_user_entered
+    additional_metadata
+
+La canonicalización debe hacer equivalentes la omisión y null donde el contrato
+los trata igual, ordenar las claves JSON y definir una representación decimal y
+temporal estable. Sin esas reglas, dos requests semánticamente iguales podrían
+generar hashes diferentes.
+
+Esta etapa requiere migración, actualización de Domain/Application,
+persistencia PostgreSQL y pruebas de compatibilidad. No debe mezclarse con el
+primer cambio.
+
+
+5. ALTERNATIVAS DESCARTADAS PARA EL PRIMER CAMBIO
+=================================================
+
+Eliminar raw_payload_json:
+
+- rompe la comparación actual de idempotencia;
+- elimina la reproducción exacta del request;
+- requiere definir antes canonicalización, hash y retención.
+
+Eliminar device y consultar siempre metadata_json/raw_payload_json:
+
+- reduce una copia pequeña;
+- empeora filtros y consultas por fabricante/modelo/tipo;
+- mezcla la semántica del dispositivo con la de source_revision.
+
+Crear inmediatamente tablas normalizadas para dispositivos y revisiones:
+
+- requiere resolver identidad y mutabilidad de objetos HealthKit;
+- una revisión o dispositivo se repite, pero no existe todavía un identificador
+  confiable en todos los registros;
+- introduce alcance arquitectónico no justificado sin métricas de volumen.
+
+
+6. IMPACTO ESPERADO
+===================
+
+Primer cambio:
+
+- contrato HTTP: sin cambios;
+- esquema PostgreSQL: sin cambios;
+- identidad e idempotencia: sin cambios;
+- información de investigación: conservada;
+- metadata_json: contiene únicamente additional_metadata, igual que Android;
+- raw_payload_json: continúa siendo deliberadamente redundante por auditoría.
+
+Segunda etapa opcional:
+
+- mayor reducción de almacenamiento;
+- requiere migración y una nueva regla formal de comparación de contenido;
+- puede reducir trazabilidad si no se conserva una evidencia de auditoría.
+
+
+7. CRITERIOS PREVIOS A IMPLEMENTAR
+==================================
+
+- confirmar si raw_payload_json debe conservarse indefinidamente por razones de
+  tesis, auditoría o depuración;
+- medir pg_column_size(device), pg_column_size(metadata_json) y
+  pg_column_size(raw_payload_json) sobre registros reales;
+- confirmar qué campos se consultarán directamente para ciencia de datos;
+- decidir si source_revision.name debe conservarse, anonimizarse o excluirse;
+- agregar pruebas que confirmen que el cambio en metadata_json no altera
+  ACCEPTED, IGNORED, VERSION_CONFLICT ni DELETE;
+- mantener intacto el almacenamiento HEALTH_CONNECT en el primer cambio.
+
+
+8. CONCLUSIÓN
+=============
+
+Sí existe redundancia, pero raw_payload_json cumple actualmente funciones que
+impiden eliminarlo de forma segura. La propuesta inicial es conservar las
+columnas consultables, conservar raw_payload_json para auditoría e idempotencia,
+y reducir metadata_json exclusivamente a additional_metadata. No se duplican en
+esa columna device, source_revision, time_zone ni was_user_entered.
+
+Los datos recibidos desde Zepp son adecuados para identificar la aplicación que
+escribió la muestra. No son suficientes para identificar de forma concluyente
+el modelo de wearable Amazfit que la originó.

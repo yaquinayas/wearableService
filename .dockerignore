@@ -1,0 +1,15 @@
+# Only send files required to compile and run the service.
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!migrations/
+!migrations/**
+!docs/
+!docs/database/
+!docs/database/schema.sql
+!keys/
+!keys/public.pem
+!Dockerfile
+!.dockerignore

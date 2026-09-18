@@ -80,12 +80,12 @@ struct AppleHealthRecordDto {
     sync_version: Option<i64>,
     #[serde(default)]
     was_user_entered: Option<bool>,
-    #[serde(default)]
-    source_revision: Option<SourceRevisionDto>,
+    #[serde(default, rename = "source_revision")]
+    _source_revision: Option<SourceRevisionDto>,
     #[serde(default)]
     device: Option<DeviceDto>,
-    #[serde(default)]
-    time_zone: Option<String>,
+    #[serde(default, rename = "time_zone")]
+    _time_zone: Option<String>,
     #[serde(default = "empty_object")]
     additional_metadata: Value,
 }
@@ -328,13 +328,7 @@ fn build_record(
         model: device.model.clone(),
         device_type: device.name.clone(),
     });
-    let metadata_json = json!({
-        "additional_metadata": dto.additional_metadata,
-        "source_revision": dto.source_revision,
-        "device": dto.device,
-        "time_zone": dto.time_zone,
-        "was_user_entered": dto.was_user_entered,
-    });
+    let metadata_json = dto.additional_metadata;
     let data = match data_type {
         DataTypeDto::HeartRate => HealthRecordData::HeartRate(HeartRateRecord {
             samples: vec![HeartRateSample {
@@ -585,6 +579,86 @@ mod tests {
             "unit": "count",
             "additional_metadata": {}
         })
+    }
+
+    #[test]
+    fn apple_health_metadata_only_contains_additional_metadata() {
+        let iphone_payload = json!({
+            "apple_health_sample_id": "35671EB9-D880-4859-A882-8B36296F0EE9",
+            "start_at": "2026-09-13T15:36:21.497Z",
+            "end_at": "2026-09-13T15:36:26.610Z",
+            "data_origin": "com.apple.health.test",
+            "value": 13,
+            "unit": "count",
+            "source_revision": {
+                "name": "Apple Health User",
+                "version": "26.5.2",
+                "product_type": "iPhone16,1",
+                "bundle_identifier": "com.apple.health.test",
+                "operating_system_version": "26.5.2"
+            },
+            "device": {
+                "name": "iPhone",
+                "model": "iPhone",
+                "manufacturer": "Apple Inc.",
+                "hardware_version": "iPhone16,1",
+                "software_version": "26.5.2"
+            },
+            "additional_metadata": {}
+        });
+        let zepp_payload = json!({
+            "apple_health_sample_id": "81F78D96-8E07-4CEE-8D15-FC1B56C1432F",
+            "start_at": "2026-09-13T18:42:00.000Z",
+            "end_at": "2026-09-13T18:42:59.000Z",
+            "data_origin": "com.huami.watch",
+            "value": 83,
+            "unit": "count/min",
+            "source_revision": {
+                "name": "Zepp",
+                "version": "202608311627",
+                "product_type": "iPhone16,1",
+                "bundle_identifier": "com.huami.watch",
+                "operating_system_version": "26.5.2"
+            },
+            "additional_metadata": {"external_uuid": "research-id"}
+        });
+
+        let iphone_dto = serde_json::from_value(iphone_payload.clone()).unwrap();
+        let iphone = match build_record(
+            Uuid::new_v4(),
+            DataTypeDto::Steps,
+            iphone_payload.clone(),
+            iphone_dto,
+            Utc::now(),
+        ) {
+            Ok(record) => record,
+            Err(_) => panic!("el payload real de iPhone debe ser válido"),
+        };
+        assert_eq!(iphone.metadata_json, json!({}));
+        assert_eq!(iphone.raw_payload_json, iphone_payload);
+        assert_eq!(
+            iphone.device,
+            Some(Device {
+                manufacturer: Some("Apple Inc.".to_string()),
+                model: Some("iPhone".to_string()),
+                device_type: Some("iPhone".to_string()),
+            })
+        );
+
+        let zepp_dto = serde_json::from_value(zepp_payload.clone()).unwrap();
+        let zepp = match build_record(
+            Uuid::new_v4(),
+            DataTypeDto::HeartRate,
+            zepp_payload.clone(),
+            zepp_dto,
+            Utc::now(),
+        ) {
+            Ok(record) => record,
+            Err(_) => panic!("el payload real de Zepp debe ser válido"),
+        };
+        assert_eq!(zepp.metadata_json, json!({"external_uuid": "research-id"}));
+        assert_eq!(zepp.raw_payload_json, zepp_payload);
+        assert_eq!(zepp.device, None);
     }
 
     #[tokio::test]
