@@ -1,8 +1,8 @@
 ENDPOINTS DE CONSULTA — PANEL DE ADMINISTRACIÓN
 ================================================
 
-1. Consultar datos de salud de un docente
-------------------------------------------
+1. Consultar datos de salud
+---------------------------
 
 Método y ruta:
 
@@ -16,13 +16,14 @@ El JWT debe contener el permiso configurado en ADMIN_PERMISSION_ID.
 
 Parámetros obligatorios:
 
-- teacher_id: UUID del docente que se desea consultar.
 - data_type: HEART_RATE o STEPS.
 - from: inicio del rango en formato ISO-8601.
 - to: fin del rango en formato ISO-8601.
 
 Parámetros opcionales:
 
+- teacher_id: UUID para limitar la consulta a un docente. Si un administrador lo
+  omite, se consultan todos los docentes.
 - data_origin: filtra por la aplicación de origen del registro.
 - time_basis: OCCURRED o RECORDED. Valor predeterminado: OCCURRED.
 - quality: ALL, FLAGGED o UNFLAGGED. Valor predeterminado: ALL.
@@ -31,8 +32,10 @@ Parámetros opcionales:
 
 Restricciones:
 
-- Un administrador debe enviar teacher_id explícitamente.
-- No existe una consulta global implícita para administradores.
+- Un administrador puede omitir teacher_id para cargar información de todos los
+  docentes.
+- La consulta global se ordena desde el registro más reciente.
+- Si se envía teacher_id, la consulta se limita a ese docente.
 - from debe ser anterior a to.
 - El rango máximo permitido es de 31 días.
 - El intervalo de consulta usa semántica [from, to).
@@ -45,15 +48,22 @@ Ejemplo para pasos:
 
 GET /health-data?teacher_id=11111111-1111-1111-1111-111111111111&data_type=STEPS&from=2026-09-01T00%3A00%3A00Z&to=2026-10-01T00%3A00%3A00Z&limit=100&offset=0
 
+Ejemplo de carga inicial para todos los docentes:
+
+GET /health-data?data_type=STEPS&from=2026-09-01T00%3A00%3A00Z&to=2026-10-01T00%3A00%3A00Z&time_basis=OCCURRED&quality=ALL&limit=100&offset=0
+
+En una consulta global, teacher_id y teacher_email se incluyen dentro de cada
+elemento de items:
+
 Respuesta HTTP 200:
 
 {
-  "teacher_id": "11111111-1111-1111-1111-111111111111",
-  "teacher_email": "docente@example.com",
   "data_type": "STEPS",
   "items": [
     {
       "id": "22222222-2222-2222-2222-222222222222",
+      "teacher_id": "11111111-1111-1111-1111-111111111111",
+      "teacher_email": "docente@example.com",
       "recorded_at": "2026-09-15T14:12:00Z",
       "quality_flags": [],
       "record": {
@@ -77,7 +87,7 @@ Respuestas de error relevantes:
 - 400 INVALID_TIME_RANGE: rango inválido o superior a 31 días.
 - 400 INVALID_LIMIT: limit fuera del intervalo permitido.
 - 401 UNAUTHORIZED: JWT ausente, inválido o expirado.
-- 403 FORBIDDEN: permiso insuficiente o teacher_id omitido por un administrador.
+- 403 FORBIDDEN: permiso insuficiente o un docente intenta consultar otro teacher_id.
 - 500 INTERNAL_ERROR: error al consultar PostgreSQL.
 
 No se implementaron endpoints separados para HEART_RATE y STEPS. Ambos tipos se

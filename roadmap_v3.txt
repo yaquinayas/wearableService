@@ -520,9 +520,8 @@ implementado aún.
 - No se crearán endpoints separados por métrica.
 - DECISIÓN APROBADA: teacher consultará exclusivamente los datos asociados al sub
   del JWT y no enviará teacher_id.
-- Admin podrá consultar datos de otro docente únicamente si envía teacher_id de
-  forma explícita.
-- Admin no podrá omitir teacher_id para realizar una consulta global implícita.
+- Admin podrá consultar datos de otro docente enviando teacher_id o consultar
+  todos los docentes omitiendo ese parámetro.
 - Un usuario con permisos teacher y admin consultará sus propios datos cuando no
   envíe teacher_id y utilizará alcance administrativo cuando lo envíe.
 - DECISIÓN APROBADA: el rango de consulta utilizará semántica semiabierta
@@ -550,16 +549,16 @@ implementado aún.
 - limit tendrá valor 100 por defecto y máximo 1000; offset tendrá valor 0 por
   defecto y no podrá ser negativo.
 - El rango máximo permitido entre from y to será de 31 días.
-- Con time_basis=OCCURRED, el orden será estable y ascendente por start_at y
-  health_connect_record_id.
-- Con time_basis=RECORDED, el orden será estable y ascendente por recorded_at y
-  health_connect_record_id.
+- Para un docente, el orden será estable y ascendente por la base temporal y la
+  identidad externa. Para una consulta global de admin, será descendente para
+  devolver primero los registros más recientes.
 - La respuesta tendrá items, limit y offset y no calculará total.
-- DECISIÓN APROBADA: la respuesta incluirá teacher_id y data_type una sola vez a
-  nivel superior, junto con items, limit y offset.
-- Cada item contendrá id interno, recorded_at generado por el servidor,
-  quality_flags y el objeto record con la misma representación utilizada durante
-  el UPSERT.
+- En consultas de un docente, la respuesta incluirá teacher_id, teacher_email y
+  data_type a nivel superior. En consultas globales no incluirá propietario a
+  nivel superior.
+- Cada item contendrá id interno, teacher_id, teacher_email, recorded_at generado
+  por el servidor, quality_flags y el objeto record con la misma representación
+  utilizada durante el UPSERT.
 - HEART_RATE devolverá todas las samples originales y STEPS devolverá count.
 - raw_payload_json no se expondrá como un segundo objeto porque corresponde a la
   copia persistida de record y duplicaría la información.

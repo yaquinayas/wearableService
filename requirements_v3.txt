@@ -456,8 +456,9 @@ El backend no deberá aceptar que un cliente autenticado suplante a otro `teache
 ### BE-HC-024
 
 Un teacher consultará exclusivamente los datos asociados al `sub` del JWT. Un
-admin podrá consultar otro docente únicamente enviando `teacher_id` de forma
-explícita. No existirá consulta global implícita para admin.
+admin podrá limitar la consulta enviando `teacher_id` o consultar todos los
+docentes omitiendo ese parámetro. Un usuario con ambos permisos consultará sus
+propios datos cuando omita `teacher_id`.
 
 ---
 
@@ -769,7 +770,8 @@ limit
 offset
 ```
 
-`teacher_id` solo podrá utilizarse con alcance admin. `time_basis` aceptará:
+`teacher_id` solo podrá utilizarse con alcance admin. Un admin que lo omita
+consultará todos los docentes. `time_basis` aceptará:
 
 - `OCCURRED`, predeterminado: devuelve registros completos que se superpongan
   con `[from, to)` mediante `start_at < to AND end_at > from`;
@@ -786,18 +788,22 @@ offset: 0 por defecto
 rango máximo from/to: 31 días
 ```
 
-Con `OCCURRED` se ordenará por `start_at` y `health_connect_record_id`. Con
-`RECORDED` se ordenará por `recorded_at` y `health_connect_record_id`.
+Las consultas de un docente mantendrán orden ascendente. Las consultas globales
+de admin se ordenarán de forma descendente para devolver primero la información
+más reciente.
 
 Respuesta:
 
 ```json
 {
   "teacher_id": "UUID",
+  "teacher_email": "teacher@example.com",
   "data_type": "HEART_RATE",
   "items": [
     {
       "id": "UUID",
+      "teacher_id": "UUID",
+      "teacher_email": "teacher@example.com",
       "recorded_at": "2026-08-26T14:12:00Z",
       "quality_flags": [],
       "record": {
@@ -822,7 +828,9 @@ Respuesta:
 ```
 
 La respuesta no incluirá `total`. Para `STEPS`, `record` contendrá `count` en
-lugar de `samples`.
+lugar de `samples`. En consultas de un docente, `teacher_id` y `teacher_email`
+también se incluirán a nivel superior. En consultas globales solo aparecerán en
+cada elemento de `items`.
 
 ---
 

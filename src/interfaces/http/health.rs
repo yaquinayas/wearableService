@@ -68,8 +68,10 @@ enum QualityDto {
 
 #[derive(Debug, Serialize)]
 pub struct HealthDataQueryResponseDto {
-    teacher_id: Uuid,
-    teacher_email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teacher_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teacher_email: Option<String>,
     data_type: &'static str,
     items: Vec<HealthDataQueryItemDto>,
     limit: u32,
@@ -79,6 +81,8 @@ pub struct HealthDataQueryResponseDto {
 #[derive(Debug, Serialize)]
 struct HealthDataQueryItemDto {
     id: Uuid,
+    teacher_id: Uuid,
+    teacher_email: String,
     recorded_at: DateTime<Utc>,
     quality_flags: Vec<String>,
     record: Value,
@@ -106,7 +110,7 @@ pub async fn get_health_data(
         }
     };
     let teacher_id = match query.teacher_id {
-        Some(teacher_id) if user.has_permission(&state.admin_permission_id) => teacher_id,
+        Some(teacher_id) if user.has_permission(&state.admin_permission_id) => Some(teacher_id),
         Some(_) => {
             return error(
                 StatusCode::FORBIDDEN,
@@ -116,12 +120,13 @@ pub async fn get_health_data(
             )
             .into_response()
         }
-        None if user.has_permission(&state.teacher_permission_id) => user.user_id,
+        None if user.has_permission(&state.teacher_permission_id) => Some(user.user_id),
+        None if user.has_permission(&state.admin_permission_id) => None,
         None => {
             return error(
                 StatusCode::FORBIDDEN,
                 "FORBIDDEN",
-                "Un administrador debe enviar teacher_id explícitamente.",
+                "Permiso insuficiente.",
                 None,
             )
             .into_response()
@@ -188,6 +193,8 @@ pub async fn get_health_data(
                 .into_iter()
                 .map(|item| HealthDataQueryItemDto {
                     id: item.id,
+                    teacher_id: item.teacher_id,
+                    teacher_email: item.teacher_email,
                     recorded_at: item.recorded_at,
                     quality_flags: item.quality_flags,
                     record: item.record,
@@ -795,14 +802,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_must_send_teacher_id() {
+    async fn admin_can_query_all_teachers_without_teacher_id() {
         let (status, response) = get(
             app(vec!["admin".to_string()]),
             "data_type=STEPS&from=2026-08-01T00%3A00%3A00Z&to=2026-08-02T00%3A00%3A00Z",
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(response["code"], "FORBIDDEN");
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.get("teacher_id").is_none());
+        assert!(response.get("teacher_email").is_none());
+        assert_eq!(response["data_type"], "STEPS");
+        assert_eq!(response["items"], json!([]));
     }
 
     #[tokio::test]

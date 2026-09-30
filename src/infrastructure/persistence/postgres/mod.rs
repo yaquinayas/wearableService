@@ -83,48 +83,64 @@ impl HealthDataReadRepository for PostgresHealthDataRepository {
         &self,
         query: HealthDataQuery,
     ) -> Result<HealthDataQueryResult, ProcessBatchError> {
-        let teacher_email =
-            sqlx::query_scalar::<_, String>("SELECT email FROM teachers WHERE id = $1")
-                .bind(query.teacher_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(persistence_error)?;
+        let teacher_email = match query.teacher_id {
+            Some(teacher_id) => Some(
+                sqlx::query_scalar::<_, String>("SELECT email FROM teachers WHERE id = $1")
+                    .bind(teacher_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(persistence_error)?,
+            ),
+            None => None,
+        };
 
         let mut sql = QueryBuilder::<Postgres>::new(
-            "SELECT id, recorded_at, quality_flags, raw_payload_json FROM health_data_records WHERE teacher_id = ",
+            "SELECT records.id, records.teacher_id, teachers.email AS teacher_email, records.recorded_at, records.quality_flags, records.raw_payload_json FROM health_data_records records JOIN teachers ON teachers.id = records.teacher_id WHERE records.data_type = ",
         );
-        sql.push_bind(query.teacher_id)
-            .push(" AND data_type = ")
-            .push_bind(data_type_code(query.data_type));
+        sql.push_bind(data_type_code(query.data_type));
+        if let Some(teacher_id) = query.teacher_id {
+            sql.push(" AND records.teacher_id = ").push_bind(teacher_id);
+        }
         match query.time_basis {
             QueryTimeBasis::Occurred => {
-                sql.push(" AND start_at < ")
+                sql.push(" AND records.start_at < ")
                     .push_bind(query.to)
-                    .push(" AND end_at > ")
+                    .push(" AND records.end_at > ")
                     .push_bind(query.from);
             }
             QueryTimeBasis::Recorded => {
-                sql.push(" AND recorded_at >= ")
+                sql.push(" AND records.recorded_at >= ")
                     .push_bind(query.from)
-                    .push(" AND recorded_at < ")
+                    .push(" AND records.recorded_at < ")
                     .push_bind(query.to);
             }
         }
         if let Some(data_origin) = query.data_origin {
-            sql.push(" AND data_origin = ").push_bind(data_origin);
+            sql.push(" AND records.data_origin = ")
+                .push_bind(data_origin);
         }
         match query.quality {
             QueryQuality::All => {}
             QueryQuality::Flagged => {
-                sql.push(" AND cardinality(quality_flags) > 0");
+                sql.push(" AND cardinality(records.quality_flags) > 0");
             }
             QueryQuality::Unflagged => {
-                sql.push(" AND cardinality(quality_flags) = 0");
+                sql.push(" AND cardinality(records.quality_flags) = 0");
             }
         }
-        match query.time_basis {
-            QueryTimeBasis::Occurred => sql.push(" ORDER BY start_at, source_record_id"),
-            QueryTimeBasis::Recorded => sql.push(" ORDER BY recorded_at, source_record_id"),
+        match (query.teacher_id, query.time_basis) {
+            (Some(_), QueryTimeBasis::Occurred) => {
+                sql.push(" ORDER BY records.start_at, records.source_record_id")
+            }
+            (Some(_), QueryTimeBasis::Recorded) => {
+                sql.push(" ORDER BY records.recorded_at, records.source_record_id")
+            }
+            (None, QueryTimeBasis::Occurred) => sql.push(
+                " ORDER BY records.start_at DESC, records.source_record_id DESC, records.teacher_id",
+            ),
+            (None, QueryTimeBasis::Recorded) => sql.push(
+                " ORDER BY records.recorded_at DESC, records.source_record_id DESC, records.teacher_id",
+            ),
         };
         sql.push(" LIMIT ")
             .push_bind(i64::from(query.limit))
@@ -141,6 +157,8 @@ impl HealthDataReadRepository for PostgresHealthDataRepository {
             .map(|row| {
                 Ok(HealthDataQueryItem {
                     id: row.try_get("id").map_err(persistence_error)?,
+                    teacher_id: row.try_get("teacher_id").map_err(persistence_error)?,
+                    teacher_email: row.try_get("teacher_email").map_err(persistence_error)?,
                     recorded_at: row.try_get("recorded_at").map_err(persistence_error)?,
                     quality_flags: row.try_get("quality_flags").map_err(persistence_error)?,
                     record: row.try_get("raw_payload_json").map_err(persistence_error)?,
@@ -779,7 +797,7 @@ mod tests {
 
         let result = repository
             .query(HealthDataQuery {
-                teacher_id,
+                teacher_id: Some(teacher_id),
                 data_type: HealthDataType::Steps,
                 from: timestamp(0),
                 to: timestamp(6),
@@ -792,8 +810,31 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(result.teacher_email, email);
+        assert_eq!(result.teacher_email.as_deref(), Some(email.as_str()));
         assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].teacher_id, teacher_id);
+        assert_eq!(result.items[0].teacher_email, email);
         assert_eq!(result.items[0].record["count"], "42");
+
+        let global_result = repository
+            .query(HealthDataQuery {
+                teacher_id: None,
+                data_type: HealthDataType::Steps,
+                from: timestamp(0),
+                to: timestamp(6),
+                data_origin: Some("integration.test".to_string()),
+                time_basis: QueryTimeBasis::Occurred,
+                quality: QueryQuality::All,
+                limit: 1_000,
+                offset: 0,
+            })
+            .await
+            .unwrap();
+        assert!(global_result.teacher_email.is_none());
+        assert!(global_result.items.iter().any(|item| {
+            item.teacher_id == teacher_id
+                && item.teacher_email == email
+                && item.record["count"] == "42"
+        }));
     }
 }

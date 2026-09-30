@@ -168,7 +168,7 @@ pub enum QueryQuality {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthDataQuery {
-    pub teacher_id: Uuid,
+    pub teacher_id: Option<Uuid>,
     pub data_type: HealthDataType,
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
@@ -182,6 +182,8 @@ pub struct HealthDataQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HealthDataQueryItem {
     pub id: Uuid,
+    pub teacher_id: Uuid,
+    pub teacher_email: String,
     pub recorded_at: DateTime<Utc>,
     pub quality_flags: Vec<String>,
     pub record: Value,
@@ -189,7 +191,7 @@ pub struct HealthDataQueryItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HealthDataQueryResult {
-    pub teacher_email: String,
+    pub teacher_email: Option<String>,
     pub items: Vec<HealthDataQueryItem>,
 }
 
@@ -329,7 +331,9 @@ impl HealthDataReadRepository for InMemoryHealthDataRepository {
         _query: HealthDataQuery,
     ) -> Result<HealthDataQueryResult, ProcessBatchError> {
         Ok(HealthDataQueryResult {
-            teacher_email: "teacher@example.test".to_string(),
+            teacher_email: _query
+                .teacher_id
+                .map(|_| "teacher@example.test".to_string()),
             items: Vec::new(),
         })
     }
