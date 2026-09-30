@@ -5,6 +5,7 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -180,8 +181,16 @@ pub struct HealthDataQuery {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HealthDataQueryItem {
+    pub id: Uuid,
     pub recorded_at: DateTime<Utc>,
-    pub record: HealthDataRecord,
+    pub quality_flags: Vec<String>,
+    pub record: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HealthDataQueryResult {
+    pub teacher_email: String,
+    pub items: Vec<HealthDataQueryItem>,
 }
 
 #[async_trait]
@@ -189,7 +198,20 @@ pub trait HealthDataReadRepository: Send + Sync {
     async fn query(
         &self,
         query: HealthDataQuery,
-    ) -> Result<Vec<HealthDataQueryItem>, ProcessBatchError>;
+    ) -> Result<HealthDataQueryResult, ProcessBatchError>;
+}
+
+#[async_trait]
+impl<T> HealthDataReadRepository for Arc<T>
+where
+    T: HealthDataReadRepository + ?Sized,
+{
+    async fn query(
+        &self,
+        query: HealthDataQuery,
+    ) -> Result<HealthDataQueryResult, ProcessBatchError> {
+        (**self).query(query).await
+    }
 }
 
 #[async_trait]
@@ -297,6 +319,19 @@ impl HealthDataRepository for InMemoryHealthDataRepository {
         state.records = records;
         state.tombstones = tombstones;
         Ok(results)
+    }
+}
+
+#[async_trait]
+impl HealthDataReadRepository for InMemoryHealthDataRepository {
+    async fn query(
+        &self,
+        _query: HealthDataQuery,
+    ) -> Result<HealthDataQueryResult, ProcessBatchError> {
+        Ok(HealthDataQueryResult {
+            teacher_email: "teacher@example.test".to_string(),
+            items: Vec::new(),
+        })
     }
 }
 

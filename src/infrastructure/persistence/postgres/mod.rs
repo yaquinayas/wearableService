@@ -1,11 +1,12 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
 
 use crate::{
     application::health::{
         BatchOperation, BatchOperationResult, BatchOperationStatus, DeleteHealthData,
-        HealthDataRepository, ProcessBatchError,
+        HealthDataQuery, HealthDataQueryItem, HealthDataQueryResult, HealthDataReadRepository,
+        HealthDataRepository, ProcessBatchError, QueryQuality, QueryTimeBasis,
     },
     domain::health::{
         HealthDataRecord, HealthDataSource, HealthDataType, HealthRecordData, RecordingMethod,
@@ -73,6 +74,84 @@ impl HealthDataRepository for PostgresHealthDataRepository {
 
         transaction.commit().await.map_err(persistence_error)?;
         Ok(results)
+    }
+}
+
+#[async_trait]
+impl HealthDataReadRepository for PostgresHealthDataRepository {
+    async fn query(
+        &self,
+        query: HealthDataQuery,
+    ) -> Result<HealthDataQueryResult, ProcessBatchError> {
+        let teacher_email =
+            sqlx::query_scalar::<_, String>("SELECT email FROM teachers WHERE id = $1")
+                .bind(query.teacher_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(persistence_error)?;
+
+        let mut sql = QueryBuilder::<Postgres>::new(
+            "SELECT id, recorded_at, quality_flags, raw_payload_json FROM health_data_records WHERE teacher_id = ",
+        );
+        sql.push_bind(query.teacher_id)
+            .push(" AND data_type = ")
+            .push_bind(data_type_code(query.data_type));
+        match query.time_basis {
+            QueryTimeBasis::Occurred => {
+                sql.push(" AND start_at < ")
+                    .push_bind(query.to)
+                    .push(" AND end_at > ")
+                    .push_bind(query.from);
+            }
+            QueryTimeBasis::Recorded => {
+                sql.push(" AND recorded_at >= ")
+                    .push_bind(query.from)
+                    .push(" AND recorded_at < ")
+                    .push_bind(query.to);
+            }
+        }
+        if let Some(data_origin) = query.data_origin {
+            sql.push(" AND data_origin = ").push_bind(data_origin);
+        }
+        match query.quality {
+            QueryQuality::All => {}
+            QueryQuality::Flagged => {
+                sql.push(" AND cardinality(quality_flags) > 0");
+            }
+            QueryQuality::Unflagged => {
+                sql.push(" AND cardinality(quality_flags) = 0");
+            }
+        }
+        match query.time_basis {
+            QueryTimeBasis::Occurred => sql.push(" ORDER BY start_at, source_record_id"),
+            QueryTimeBasis::Recorded => sql.push(" ORDER BY recorded_at, source_record_id"),
+        };
+        sql.push(" LIMIT ")
+            .push_bind(i64::from(query.limit))
+            .push(" OFFSET ")
+            .push_bind(i64::from(query.offset));
+
+        let rows = sql
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(persistence_error)?;
+        let items = rows
+            .into_iter()
+            .map(|row| {
+                Ok(HealthDataQueryItem {
+                    id: row.try_get("id").map_err(persistence_error)?,
+                    recorded_at: row.try_get("recorded_at").map_err(persistence_error)?,
+                    quality_flags: row.try_get("quality_flags").map_err(persistence_error)?,
+                    record: row.try_get("raw_payload_json").map_err(persistence_error)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ProcessBatchError>>()?;
+
+        Ok(HealthDataQueryResult {
+            teacher_email,
+            items,
+        })
     }
 }
 
@@ -670,5 +749,51 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(persisted_steps, steps_value);
+    }
+
+    #[tokio::test]
+    async fn queries_health_data_with_the_teacher_email() {
+        let Some((pool, repository)) = repository().await else {
+            return;
+        };
+        let teacher_id = Uuid::new_v4();
+        let email = format!("{}@example.test", teacher_id);
+        sqlx::query(
+            "INSERT INTO teachers (id, email, created_at, updated_at) VALUES ($1, $2, NOW(), NOW())",
+        )
+        .bind(teacher_id)
+        .bind(&email)
+        .execute(&pool)
+        .await
+        .expect("No fue posible crear el docente de prueba");
+        let external_id = format!("query-steps-{}", Uuid::new_v4());
+        repository
+            .process_batch(vec![BatchOperation::Upsert(record(
+                teacher_id,
+                &external_id,
+                10,
+                HealthRecordData::Steps(StepsRecord { count: 42.into() }),
+            ))])
+            .await
+            .unwrap();
+
+        let result = repository
+            .query(HealthDataQuery {
+                teacher_id,
+                data_type: HealthDataType::Steps,
+                from: timestamp(0),
+                to: timestamp(6),
+                data_origin: Some("integration.test".to_string()),
+                time_basis: QueryTimeBasis::Occurred,
+                quality: QueryQuality::All,
+                limit: 100,
+                offset: 0,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.teacher_email, email);
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].record["count"], "42");
     }
 }

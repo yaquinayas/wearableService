@@ -1,5 +1,8 @@
 use axum::{
-    extract::{rejection::JsonRejection, State},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Query, State,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -12,8 +15,8 @@ use uuid::Uuid;
 
 use crate::{
     application::health::{
-        BatchOperation, BatchOperationStatus, DeleteHealthData, ProcessBatchError,
-        ProcessBatchRequest, ProcessHealthDataBatch,
+        BatchOperation, BatchOperationStatus, DeleteHealthData, HealthDataQuery, ProcessBatchError,
+        ProcessBatchRequest, ProcessHealthDataBatch, QueryQuality, QueryTimeBasis,
     },
     domain::health::{
         Device, HealthDataRecord, HealthDataType, HealthRecordData, HeartRateRecord,
@@ -24,6 +27,185 @@ use crate::{
 };
 
 const MAX_METADATA_BYTES: usize = 64 * 1024;
+const MAX_QUERY_DAYS: i64 = 31;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthDataQueryDto {
+    data_type: DataTypeDto,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    #[serde(default)]
+    teacher_id: Option<Uuid>,
+    #[serde(default)]
+    data_origin: Option<String>,
+    #[serde(default)]
+    time_basis: TimeBasisDto,
+    #[serde(default)]
+    quality: QualityDto,
+    #[serde(default = "default_query_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum TimeBasisDto {
+    #[default]
+    Occurred,
+    Recorded,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum QualityDto {
+    #[default]
+    All,
+    Flagged,
+    Unflagged,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthDataQueryResponseDto {
+    teacher_id: Uuid,
+    teacher_email: String,
+    data_type: &'static str,
+    items: Vec<HealthDataQueryItemDto>,
+    limit: u32,
+    offset: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct HealthDataQueryItemDto {
+    id: Uuid,
+    recorded_at: DateTime<Utc>,
+    quality_flags: Vec<String>,
+    record: Value,
+}
+
+const fn default_query_limit() -> u32 {
+    100
+}
+
+pub async fn get_health_data(
+    State(state): State<AppState>,
+    AuthExtractor(user): AuthExtractor,
+    query: Result<Query<HealthDataQueryDto>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_QUERY",
+                rejection.body_text(),
+                None,
+            )
+            .into_response()
+        }
+    };
+    let teacher_id = match query.teacher_id {
+        Some(teacher_id) if user.has_permission(&state.admin_permission_id) => teacher_id,
+        Some(_) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+                "teacher_id requiere permiso administrativo.",
+                None,
+            )
+            .into_response()
+        }
+        None if user.has_permission(&state.teacher_permission_id) => user.user_id,
+        None => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+                "Un administrador debe enviar teacher_id explícitamente.",
+                None,
+            )
+            .into_response()
+        }
+    };
+    if query.from >= query.to || query.to - query.from > chrono::Duration::days(MAX_QUERY_DAYS) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TIME_RANGE",
+            "El rango debe ser [from, to), positivo y no superar 31 días.",
+            None,
+        )
+        .into_response();
+    }
+    if query.limit == 0 || query.limit > 1_000 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_LIMIT",
+            "limit debe estar entre 1 y 1000.",
+            None,
+        )
+        .into_response();
+    }
+    if query
+        .data_origin
+        .as_ref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DATA_ORIGIN",
+            "data_origin no puede estar vacío.",
+            None,
+        )
+        .into_response();
+    }
+
+    let data_type = query.data_type.into();
+    let repository_query = HealthDataQuery {
+        teacher_id,
+        data_type,
+        from: query.from,
+        to: query.to,
+        data_origin: query.data_origin,
+        time_basis: match query.time_basis {
+            TimeBasisDto::Occurred => QueryTimeBasis::Occurred,
+            TimeBasisDto::Recorded => QueryTimeBasis::Recorded,
+        },
+        quality: match query.quality {
+            QualityDto::All => QueryQuality::All,
+            QualityDto::Flagged => QueryQuality::Flagged,
+            QualityDto::Unflagged => QueryQuality::Unflagged,
+        },
+        limit: query.limit,
+        offset: query.offset,
+    };
+    match state.health_read_repository.query(repository_query).await {
+        Ok(result) => Json(HealthDataQueryResponseDto {
+            teacher_id,
+            teacher_email: result.teacher_email,
+            data_type: data_type_code(data_type),
+            items: result
+                .items
+                .into_iter()
+                .map(|item| HealthDataQueryItemDto {
+                    id: item.id,
+                    recorded_at: item.recorded_at,
+                    quality_flags: item.quality_flags,
+                    record: item.record,
+                })
+                .collect(),
+            limit: query.limit,
+            offset: query.offset,
+        })
+        .into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "No fue posible consultar los datos de salud.",
+            None,
+        )
+        .into_response(),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -553,12 +735,14 @@ mod tests {
     }
 
     fn app(permissions: Vec<String>) -> axum::Router {
+        let repository = Arc::new(InMemoryHealthDataRepository::default());
         create_router(AppState {
             token_validator: Arc::new(TestTokenValidator {
                 teacher_id: Uuid::new_v4(),
                 permissions,
             }),
-            health_repository: Arc::new(InMemoryHealthDataRepository::default()),
+            health_repository: repository.clone(),
+            health_read_repository: repository,
             teacher_permission_id: "teacher".to_string(),
             admin_permission_id: "admin".to_string(),
         })
@@ -578,6 +762,68 @@ mod tests {
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn get(router: axum::Router, query: &str) -> (StatusCode, Value) {
+        let response = router
+            .oneshot(
+                Request::get(format!("/health-data?{query}"))
+                    .header("authorization", "Bearer valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn teacher_can_query_own_health_data_with_email() {
+        let (status, response) = get(
+            app(vec!["teacher".to_string()]),
+            "data_type=HEART_RATE&from=2026-08-01T00%3A00%3A00Z&to=2026-08-02T00%3A00%3A00Z",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["teacher_email"], "teacher@example.test");
+        assert_eq!(response["data_type"], "HEART_RATE");
+        assert_eq!(response["limit"], 100);
+        assert_eq!(response["offset"], 0);
+    }
+
+    #[tokio::test]
+    async fn admin_must_send_teacher_id() {
+        let (status, response) = get(
+            app(vec!["admin".to_string()]),
+            "data_type=STEPS&from=2026-08-01T00%3A00%3A00Z&to=2026-08-02T00%3A00%3A00Z",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response["code"], "FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn teacher_cannot_query_an_explicit_teacher_id() {
+        let query = format!(
+            "data_type=STEPS&from=2026-08-01T00%3A00%3A00Z&to=2026-08-02T00%3A00%3A00Z&teacher_id={}",
+            Uuid::new_v4()
+        );
+        let (status, response) = get(app(vec!["teacher".to_string()]), &query).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response["code"], "FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn rejects_query_ranges_longer_than_31_days() {
+        let (status, response) = get(
+            app(vec!["teacher".to_string()]),
+            "data_type=STEPS&from=2026-08-01T00%3A00%3A00Z&to=2026-09-02T00%3A00%3A00Z",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response["code"], "INVALID_TIME_RANGE");
     }
 
     #[tokio::test]

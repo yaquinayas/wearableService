@@ -530,11 +530,13 @@ mod tests {
     }
 
     fn app() -> axum::Router {
+        let repository = Arc::new(InMemoryHealthDataRepository::default());
         create_router(AppState {
             token_validator: Arc::new(TestTokenValidator {
                 teacher_id: Uuid::new_v4(),
             }),
-            health_repository: Arc::new(InMemoryHealthDataRepository::default()),
+            health_repository: repository.clone(),
+            health_read_repository: repository,
             teacher_permission_id: "teacher".to_string(),
             admin_permission_id: "admin".to_string(),
         })

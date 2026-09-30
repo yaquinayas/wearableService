@@ -1,0 +1,13 @@
+# Decisiones de implementación
+
+## 2026-09-30 — Consulta de datos de salud para administración
+
+- Se implementa el contrato aprobado `GET /health-data`; no se crean endpoints separados por métrica.
+- Los parámetros obligatorios son `data_type`, `from` y `to`.
+- Los parámetros opcionales son `teacher_id`, `data_origin`, `time_basis`, `quality`, `limit` y `offset`.
+- Un usuario con permiso de docente consulta su propio `sub`. Un administrador debe enviar `teacher_id` explícitamente y no puede realizar consultas globales implícitas.
+- La respuesta añade `teacher_email` a nivel superior, junto con `teacher_id`, consultándolo desde `public.teachers` mediante su clave `id`.
+- Se verificó en la base configurada que `public.teachers.id` es `UUID` y `public.teachers.email` es `VARCHAR`, ambos `NOT NULL`.
+- La consulta mantiene intervalos semiabiertos `[from, to)`, rango máximo de 31 días, límite predeterminado de 100 y máximo de 1000.
+- `record` se obtiene de `raw_payload_json`, que conserva la representación original validada durante el `UPSERT`; no se expone una copia adicional de ese JSON.
+- No se modifica `docs/database/schema.sql`: la tabla `teachers` ya existe en la base indicada y no pertenece al DDL creado por este incremento.

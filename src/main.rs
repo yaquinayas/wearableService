@@ -29,9 +29,11 @@ async fn main() {
         .await
         .expect("No fue posible aplicar el esquema PostgreSQL");
 
+    let repository = Arc::new(PostgresHealthDataRepository::new(pool));
     let state = AppState {
         token_validator: Arc::new(token_validator),
-        health_repository: Arc::new(PostgresHealthDataRepository::new(pool)),
+        health_repository: repository.clone(),
+        health_read_repository: repository,
         teacher_permission_id,
         admin_permission_id,
     };
