@@ -745,6 +745,7 @@ mod tests {
             health_read_repository: repository,
             teacher_permission_id: "teacher".to_string(),
             admin_permission_id: "admin".to_string(),
+            cors_allowed_origin: "http://localhost:5173".parse().unwrap(),
         })
     }
 
@@ -824,6 +825,36 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(response["code"], "INVALID_TIME_RANGE");
+    }
+
+    #[tokio::test]
+    async fn accepts_admin_panel_cors_preflight() {
+        let response = app(vec!["admin".to_string()])
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/health-data")
+                    .header("origin", "http://localhost:5173")
+                    .header("access-control-request-method", "GET")
+                    .header("access-control-request-headers", "authorization")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            "http://localhost:5173"
+        );
+        assert!(response.headers()["access-control-allow-methods"]
+            .to_str()
+            .unwrap()
+            .contains("GET"));
+        assert!(response.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .contains("authorization"));
     }
 
     #[tokio::test]

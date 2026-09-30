@@ -539,6 +539,7 @@ mod tests {
             health_read_repository: repository,
             teacher_permission_id: "teacher".to_string(),
             admin_permission_id: "admin".to_string(),
+            cors_allowed_origin: "http://localhost:5173".parse().unwrap(),
         })
     }
 

@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use axum::{
     extract::{DefaultBodyLimit, FromRef},
-    http::StatusCode,
+    http::{header, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
 use serde::Serialize;
+use tower_http::cors::CorsLayer;
 
 use crate::{
     application::{
@@ -27,6 +28,7 @@ pub struct AppState {
     pub health_read_repository: Arc<dyn HealthDataReadRepository>,
     pub teacher_permission_id: String,
     pub admin_permission_id: String,
+    pub cors_allowed_origin: HeaderValue,
 }
 
 impl FromRef<AppState> for Arc<dyn TokenValidator> {
@@ -42,6 +44,11 @@ struct ErrorResponse {
 }
 
 pub fn create_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(state.cors_allowed_origin.clone())
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+
     Router::new()
         .route("/health", get(health))
         .route(
@@ -54,6 +61,7 @@ pub fn create_router(state: AppState) -> Router {
             post(post_apple_health_batch).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .fallback(not_found)
+        .layer(cors)
         .with_state(state)
 }
 

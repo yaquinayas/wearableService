@@ -1,5 +1,7 @@
 use std::{env, fs, sync::Arc};
 
+use axum::http::HeaderValue;
+
 use wearable_data_service::{
     infrastructure::{
         auth::jwt::JwtRs256Validator, persistence::postgres::PostgresHealthDataRepository,
@@ -13,6 +15,9 @@ async fn main() {
 
     let teacher_permission_id = required_env("TEACHER_PERMISSION_ID");
     let admin_permission_id = required_env("ADMIN_PERMISSION_ID");
+    let cors_allowed_origin = required_env("CORS_ALLOWED_ORIGIN")
+        .parse::<HeaderValue>()
+        .expect("CORS_ALLOWED_ORIGIN no contiene un origen HTTP válido");
     let public_key_path = required_env("JWT_PUBLIC_PEM_PATH");
     let public_key = fs::read(&public_key_path).unwrap_or_else(|error| {
         panic!("No fue posible leer la clave pública JWT en {public_key_path}: {error}")
@@ -36,6 +41,7 @@ async fn main() {
         health_read_repository: repository,
         teacher_permission_id,
         admin_permission_id,
+        cors_allowed_origin,
     };
     let address = server_address();
     let listener = tokio::net::TcpListener::bind(&address)

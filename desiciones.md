@@ -15,3 +15,10 @@
 ## 2026-09-30 — Documento para el panel de administración
 
 - Se crea `wearRequireAdmin.txt` con el contrato consumible del endpoint administrativo `GET /health-data`, sus filtros, reglas de autorización y ejemplos de respuesta.
+
+## 2026-09-30 — CORS para el panel de administración
+
+- El servicio permite solicitudes CORS únicamente desde el origen configurado en `CORS_ALLOWED_ORIGIN`.
+- Para desarrollo local se configura `http://localhost:5173`.
+- El preflight permite `GET`, `POST` y `OPTIONS`, con las cabeceras `Authorization` y `Content-Type`.
+- No se utiliza un origen comodín porque los endpoints exponen datos de salud autenticados.
