@@ -11,3 +11,7 @@
 - La consulta mantiene intervalos semiabiertos `[from, to)`, rango máximo de 31 días, límite predeterminado de 100 y máximo de 1000.
 - `record` se obtiene de `raw_payload_json`, que conserva la representación original validada durante el `UPSERT`; no se expone una copia adicional de ese JSON.
 - No se modifica `docs/database/schema.sql`: la tabla `teachers` ya existe en la base indicada y no pertenece al DDL creado por este incremento.
+
+## 2026-09-30 — Documento para el panel de administración
+
+- Se crea `wearRequireAdmin.txt` con el contrato consumible del endpoint administrativo `GET /health-data`, sus filtros, reglas de autorización y ejemplos de respuesta.
